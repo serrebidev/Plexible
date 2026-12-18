@@ -31,6 +31,10 @@ def test_split_repo_url_handles_common_remote_forms():
     assert release_tool._split_repo_url("git@github.com:serrebidev/Plexible.git") == (
         "github.com", "serrebidev", "Plexible")
     assert release_tool._split_repo_url("not a url") is None
+    # The cloud release remote carries a token; it must never reach the manifest URL.
+    assert release_tool._split_repo_url(
+        "https://x-access-token:secret@git.serrebiradio.com/serrebi/Plexible.git"
+    ) == ("git.serrebiradio.com", "serrebi", "Plexible")
 
 
 def test_repo_origin_prefers_forgejo_remote(monkeypatch, capsys):

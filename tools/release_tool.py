@@ -178,7 +178,7 @@ def _manifest(args: argparse.Namespace) -> int:
 
 def _split_repo_url(url: str) -> tuple[str, str, str] | None:
     """Split a git remote URL into (host, owner, name)."""
-    match = re.match(r"(?:https?://|ssh://)?(?:[^@/:]+@)?([^/:]+)[:/](.+)$", url.strip())
+    match = re.match(r"(?:https?://|ssh://)?(?:[^@/]+@)?([^/:]+)[:/](.+)$", url.strip())
     if not match:
         return None
     path = match.group(2).rstrip("/").removesuffix(".git")
