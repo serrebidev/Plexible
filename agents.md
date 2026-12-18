@@ -10,12 +10,14 @@ Plexible is a lightweight, wxPython-based Plex client for Windows. It provides a
 - **Bootstrap Mechanism**: `main.py` contains a `_evaluate_runtime_requirements` function that checks for missing modules at startup and attempts to auto-install them via `pip` if they are missing or broken.
 
 ### VLC Integration & Playback
-- **LibVLC Bootstrapping**: `plex_client/ui/playback.py` looks for local VLC installations or downloads the current stable portable VLC from VideoLAN's update feed to `LOCALAPPDATA/Plexible/vlc`. `PLEXIBLE_VLC_VERSION` overrides discovery; 3.0.24 is the offline fallback.
+- **LibVLC Bootstrapping**: `plex_client/ui/playback.py` looks for local VLC installations or downloads the current stable portable VLC from VideoLAN's update feed to `LOCALAPPDATA/Plexible/vlc`. `PLEXIBLE_VLC_VERSION` overrides discovery; 3.0.24 is the offline fallback. The download must match VideoLAN's published SHA-256 and is unpacked in a temporary folder, then renamed.
 - **Playback Modes**: Primarily uses `libvlc` for integrated playback within the UI. It handles both HLS and Direct streams.
-- **Fallback Sources**: LibVLC startup tries multiple candidate stream URLs (direct then fallback/HLS) before giving up.
+- **Fallback Sources**: LibVLC tries the candidate stream URLs in turn (direct, then fallback/HLS), also when one fails during playback. There is no pre-flight probing and no external player.
 
 ### Configuration & Persistence
-- **ConfigStore**: Managed in `plex_client/config.py`. It resolves the config path based on environment variables or the script location, defaulting to the project root or AppData for legacy migrations.
+- **ConfigStore**: Managed in `plex_client/config.py`. `PLEXIBLE_CONFIG_DIR` wins, then the project root or exe folder, then the per-user folder when that one is read-only.
+- **Pending progress**: Unsent positions are stored per server (`{server_id: {rating_key: entry}}`), because rating keys repeat between servers. Send them only to the server they were recorded on.
+- **GUI thread**: No Plex call may run on it: the screen reader goes silent. Use `MainFrame._play_in_background` for anything that ends in playback; `tests/test_main_window.py` fails on GUI-thread calls.
 - **Authentication**: Uses a Plex PIN OAuth flow via `AuthManager` (`plex_client/auth.py`). Tokens are stored in `config.json`.
 
 ### Build System (PyInstaller)
