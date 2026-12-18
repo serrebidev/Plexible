@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import wx
 
@@ -10,7 +10,7 @@ from plexapi.base import PlexObject
 from plexapi.library import Folder, LibrarySection
 
 from ..i18n import _
-from ..plex_service import MusicAlphaBucket, MusicCategory, MusicRadioOption
+from ..plex_service import MusicAlphaBucket, MusicCategory
 from .content_panel import name_control
 
 
@@ -20,6 +20,10 @@ class NodePayload:
     plex_object: Optional[object]
     identifier: str
     queue_index: Optional[int] = None
+    loading: bool = False
+    # Tree item ids say nothing once the item is gone: Windows gives the same
+    # handle to new items. Work that finishes later checks this instead.
+    deleted: bool = False
 
 
 TreeLoader = Callable[[object], Iterable[object]]
@@ -34,10 +38,8 @@ class NavigationTree(wx.TreeCtrl):
         parent: wx.Window,
         loader: TreeLoader,
         on_selection: SelectionHandler,
-        *args,
-        **kwargs,
     ) -> None:
-        super().__init__(parent, style=wx.TR_HAS_BUTTONS | wx.TR_HIDE_ROOT, *args, **kwargs)
+        super().__init__(parent, style=wx.TR_HAS_BUTTONS | wx.TR_HIDE_ROOT)
         # A native SysTreeView32 ignores SetName for MSAA purposes, so NVDA
         # announced a bare "tree view". Keep the accessible referenced.
         self._accessible = name_control(self, _("Library Navigation"), "tree")
@@ -52,15 +54,17 @@ class NavigationTree(wx.TreeCtrl):
         self._queue_selected_index: int = -1
         self._queue_saved_index: int = -1
         self._queue_collapsed: bool = False
-        self._loading_nodes: Set[str] = set()
         self.Bind(wx.EVT_TREE_ITEM_EXPANDING, self._handle_expanding)
         self.Bind(wx.EVT_TREE_ITEM_COLLAPSED, self._handle_collapsed)
         self.Bind(wx.EVT_TREE_SEL_CHANGED, self._handle_selection)
+        self.Bind(wx.EVT_TREE_DELETE_ITEM, self._handle_item_deleted)
         self.Bind(wx.EVT_WINDOW_DESTROY, self._handle_destroy)
 
     def populate(self, libraries: Iterable[LibrarySection]) -> None:
         if self._destroyed:
             return
+        selected_library = self._selected_top_level_identifier()
+        queue_items = list(self._queue_items)
         try:
             self.DeleteChildren(self._root)
         except RuntimeError:
@@ -71,6 +75,31 @@ class NavigationTree(wx.TreeCtrl):
             except RuntimeError:
                 continue
             self._add_placeholder(node)
+        self.set_queue_items(queue_items)
+        restored = self._find_child_by_identifier(self._root, selected_library)
+        if restored:
+            self.SelectItem(restored)
+
+    def _selected_top_level_identifier(self) -> str:
+        item = self.GetSelection()
+        while item and item.IsOk():
+            parent = self.GetItemParent(item)
+            if parent == self._root:
+                payload = self._payload(item)
+                return payload.identifier if payload else ""
+            item = parent
+        return ""
+
+    def _handle_item_deleted(self, event: wx.TreeEvent) -> None:
+        payload = self._payload(event.GetItem())
+        if payload:
+            payload.deleted = True
+            if payload.kind == "queue_root":
+                self._queue_root = None
+        event.Skip()
+
+    def _is_gone(self, item: Optional[wx.TreeItemId], payload: Optional[NodePayload]) -> bool:
+        return self._destroyed or not item or not item.IsOk() or bool(payload and payload.deleted)
 
     def clear(self) -> None:
         if self._destroyed:
@@ -191,7 +220,8 @@ class NavigationTree(wx.TreeCtrl):
         )
 
     def _payload(self, item: wx.TreeItemId) -> Optional[NodePayload]:
-        if self._destroyed:
+        # GetSelection() returns an invalid item when nothing is selected.
+        if self._destroyed or not item or not item.IsOk():
             return None
         try:
             data = self.GetItemData(item)
@@ -213,10 +243,9 @@ class NavigationTree(wx.TreeCtrl):
             return
         if not self._has_placeholder(item):
             return
-        loading_key = payload.identifier or self._identify(payload.plex_object)
-        if loading_key in self._loading_nodes:
+        if payload.loading:
             return
-        self._populate_children(item, payload.plex_object, loading_key)
+        self._populate_children(item, payload)
 
     def _handle_collapsed(self, event: wx.TreeEvent) -> None:
         item = event.GetItem()
@@ -226,45 +255,42 @@ class NavigationTree(wx.TreeCtrl):
         if payload and payload.kind == "queue_root":
             self._queue_collapsed = True
 
-    def _populate_children(self, item: wx.TreeItemId, plex_object: object, loading_key: str = "") -> None:
-        if self._destroyed:
-            return
+    def _populate_children(self, item: wx.TreeItemId, payload: NodePayload) -> None:
         # Keep the "Loading..." child while the server answers. Removing it here,
         # inside the expanding event, left Windows expanding an item with no
         # children, so it often stayed collapsed and Right arrow had to be
         # pressed again once the children arrived.
-        if loading_key:
-            self._loading_nodes.add(loading_key)
+        payload.loading = True
 
         def work() -> None:
             try:
-                children = list(self._loader(plex_object))
+                children = list(self._loader(payload.plex_object))
             except Exception as exc:  # noqa: BLE001
-                wx.CallAfter(self._apply_load_error, item, exc, loading_key)
+                wx.CallAfter(self._apply_load_error, item, payload, exc)
                 return
-            wx.CallAfter(self._apply_children, item, children, loading_key)
+            wx.CallAfter(self._apply_children, item, payload, children)
 
         threading.Thread(target=work, name="PlexTreeLoader", daemon=True).start()
 
-    def _apply_children(self, item: wx.TreeItemId, children: Iterable[object], loading_key: str = "") -> None:
-        self._loading_nodes.discard(loading_key)
-        if self._destroyed or not item or not item.IsOk():
+    def _apply_children(self, item: wx.TreeItemId, payload: NodePayload, children: List[object]) -> None:
+        payload.loading = False
+        if self._is_gone(item, payload):
             return
         # Still open means the user is waiting on it; collapsed means they left.
         try:
             was_expanded = self.IsExpanded(item)
         except RuntimeError:
             return
-        self._replace_children(item, list(children))
+        self._replace_children(item, children)
         if was_expanded and item.IsOk() and self.ItemHasChildren(item):
             try:
                 self.Expand(item)
             except RuntimeError:
                 pass
 
-    def _apply_load_error(self, item: wx.TreeItemId, exc: Exception, loading_key: str = "") -> None:
-        self._loading_nodes.discard(loading_key)
-        if self._destroyed or not item or not item.IsOk():
+    def _apply_load_error(self, item: wx.TreeItemId, payload: NodePayload, exc: Exception) -> None:
+        payload.loading = False
+        if self._is_gone(item, payload):
             return
         try:
             self.DeleteChildren(item)
@@ -402,7 +428,7 @@ class NavigationTree(wx.TreeCtrl):
             self.EnsureVisible(item)
         except RuntimeError:
             return
-        self._schedule_focus_first_child(item)
+        self._schedule_focus_first_child(item, self._payload(item))
 
     def first_real_child(self, item: wx.TreeItemId) -> Optional[wx.TreeItemId]:
         child, cookie = self.GetFirstChild(item)
@@ -413,8 +439,10 @@ class NavigationTree(wx.TreeCtrl):
             child, cookie = self.GetNextChild(item, cookie)
         return None
 
-    def _schedule_focus_first_child(self, item: wx.TreeItemId, attempts: int = 8, delay_ms: int = 90) -> None:
-        if attempts <= 0 or self._destroyed or not item or not item.IsOk():
+    def _schedule_focus_first_child(
+        self, item: wx.TreeItemId, payload: Optional[NodePayload], attempts: int = 8, delay_ms: int = 90
+    ) -> None:
+        if attempts <= 0 or self._is_gone(item, payload):
             return
         child = self.first_real_child(item)
         if child and child.IsOk():
@@ -424,7 +452,7 @@ class NavigationTree(wx.TreeCtrl):
             except RuntimeError:
                 pass
             return
-        wx.CallLater(delay_ms, self._schedule_focus_first_child, item, attempts - 1, delay_ms)
+        wx.CallLater(delay_ms, self._schedule_focus_first_child, item, payload, attempts - 1, delay_ms)
 
     def _handle_destroy(self, event: wx.WindowDestroyEvent) -> None:
         self._destroyed = True
@@ -433,12 +461,16 @@ class NavigationTree(wx.TreeCtrl):
     def focus_path(self, lineage: Sequence[PlexObject]) -> None:
         if self._destroyed or not lineage:
             return
-        wx.CallAfter(self._focus_path_step, list(lineage), 0, self._root)
+        wx.CallAfter(self._focus_path_step, list(lineage), 0, self._root, None)
 
-    def _focus_path_step(self, lineage: List[PlexObject], index: int, parent_item: wx.TreeItemId) -> None:
-        if self._destroyed or index >= len(lineage):
-            return
-        if not parent_item or not parent_item.IsOk():
+    def _focus_path_step(
+        self,
+        lineage: List[PlexObject],
+        index: int,
+        parent_item: wx.TreeItemId,
+        parent_payload: Optional[NodePayload],
+    ) -> None:
+        if index >= len(lineage) or self._is_gone(parent_item, parent_payload):
             return
         target = lineage[index]
         target_id = self._identify(target)
@@ -446,35 +478,31 @@ class NavigationTree(wx.TreeCtrl):
             return
         child_item = self._find_child_by_identifier(parent_item, target_id)
         if not child_item:
-            parent_payload = self._payload(parent_item)
             parent_obj = parent_payload.plex_object if parent_payload else None
-            if not parent_obj:
+            if not parent_obj or parent_payload.loading:
                 return
-            loading_key = parent_payload.identifier or self._identify(parent_obj)
-            if loading_key and loading_key in self._loading_nodes:
-                return
-            if loading_key:
-                self._loading_nodes.add(loading_key)
+            parent_payload.loading = True
+
+            def apply(children: Optional[List[object]], error: Optional[Exception]) -> None:
+                parent_payload.loading = False
+                if children is None:
+                    print(f"[NavigationTree] Unable to load children during focus: {error}")
+                    return
+                if self._is_gone(parent_item, parent_payload):
+                    return
+                self._replace_children(
+                    parent_item,
+                    children,
+                    completion=lambda: self._focus_path_step(lineage, index, parent_item, parent_payload),
+                )
 
             def load_children() -> None:
                 try:
                     children = list(self._loader(parent_obj))
-                    error: Optional[Exception] = None
                 except Exception as exc:  # noqa: BLE001
-                    children = None
-                    error = exc
-                def apply(children_list: Optional[List[object]], err: Optional[Exception]) -> None:
-                    if loading_key:
-                        self._loading_nodes.discard(loading_key)
-                    if err:
-                        print(f"[NavigationTree] Unable to load children during focus: {err}")
-                        return
-                    if children_list is None:
-                        return
-                    def done() -> None:
-                        self._focus_path_step(lineage, index, parent_item)
-                    self._replace_children(parent_item, children_list, completion=done)
-                wx.CallAfter(apply, children, error)
+                    wx.CallAfter(apply, None, exc)
+                    return
+                wx.CallAfter(apply, children, None)
 
             threading.Thread(target=load_children, name="PlexNavNodeLoader", daemon=True).start()
             return
@@ -491,7 +519,7 @@ class NavigationTree(wx.TreeCtrl):
             except RuntimeError:
                 pass
             return
-        wx.CallAfter(self._focus_path_step, lineage, index + 1, child_item)
+        wx.CallAfter(self._focus_path_step, lineage, index + 1, child_item, self._payload(child_item))
 
     def _identify(self, plex_object: Optional[object]) -> str:
         if not plex_object:
@@ -516,9 +544,6 @@ class NavigationTree(wx.TreeCtrl):
             child, cookie = self.GetNextChild(parent, cookie)
         return None
 
-    def _apply_children_from_list(self, item: wx.TreeItemId, children: Iterable[object]) -> None:
-        self._replace_children(item, list(children))
-
     def _replace_children(
         self,
         item: wx.TreeItemId,
@@ -536,17 +561,18 @@ class NavigationTree(wx.TreeCtrl):
             if completion:
                 completion()
             return
-        self._append_children_batch(item, children, 0, completion=completion)
+        self._append_children_batch(item, self._payload(item), children, 0, completion=completion)
 
     def _append_children_batch(
         self,
         item: wx.TreeItemId,
+        payload: Optional[NodePayload],
         children: List[object],
         start: int,
         batch_size: int = 80,
         completion: Optional[Callable[[], None]] = None,
     ) -> None:
-        if self._destroyed or not item or not item.IsOk():
+        if self._is_gone(item, payload):
             return
         end = min(len(children), start + batch_size)
         print(f"[NavigationTree] append batch start={start} end={end} total={len(children)}")
@@ -555,14 +581,8 @@ class NavigationTree(wx.TreeCtrl):
             child_type = getattr(child, "type", "") or ("folder" if isinstance(child, Folder) else "item")
             label = getattr(child, "title", None) or getattr(child, "label", None) or str(child)
             # Add type context for music items to distinguish albums from tracks
-            if child_type == "track":
-                label = self._format_music_label(label, "track")
-            elif child_type == "artist":
-                label = self._format_music_label(label, "artist")
-            elif child_type == "album":
-                label = self._format_music_label(label, "album")
-            elif child_type == "track":
-                label = self._format_music_label(label, "track")
+            if child_type in ("artist", "album", "track"):
+                label = self._format_music_label(label, child_type)
             try:
                 child_item = self.AppendItem(item, label, data=self._wrap(child_type, child))
             except RuntimeError:
@@ -570,7 +590,7 @@ class NavigationTree(wx.TreeCtrl):
             if self._is_expandable(child):
                 self._add_placeholder(child_item)
         if end < len(children):
-            wx.CallAfter(self._append_children_batch, item, children, end, batch_size, completion)
+            wx.CallAfter(self._append_children_batch, item, payload, children, end, batch_size, completion)
         elif completion:
             completion()
 
