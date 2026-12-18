@@ -1,6 +1,7 @@
 """First run without VLC: never download while loading, download in the background on first play."""
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 from types import SimpleNamespace
@@ -23,8 +24,9 @@ def portable_root(tmp_path, monkeypatch):
 
 def _fake_vlc(root, version):
     folder = root / "win64" / f"vlc-{version}-win64" / f"vlc-{version}"
-    folder.mkdir(parents=True)
+    (folder / "plugins").mkdir(parents=True)
     (folder / "libvlc.dll").write_bytes(b"")
+    (folder / "libvlccore.dll").write_bytes(b"")
     return folder
 
 
@@ -52,25 +54,55 @@ def test_an_earlier_download_is_found_without_the_network(monkeypatch, portable_
     assert playback._ensure_portable_vlc("win64") == newest
 
 
-def test_download_reports_its_progress(monkeypatch, portable_root):
+@pytest.fixture
+def videolan(monkeypatch):
+    """Serves a small VLC archive and its published checksum."""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("vlc-3.0.24/libvlccore.dll", b"c")
+        zf.writestr("vlc-3.0.24/plugins/a.dll", b"p")
         zf.writestr("vlc-3.0.24/libvlc.dll", b"x" * 4000)
     data = archive.getvalue()
-    chunks = [data[i : i + 1000] for i in range(0, len(data), 1000)]
+    site = SimpleNamespace(data=data, sha256=hashlib.sha256(data).hexdigest())
 
-    response = MagicMock()
-    response.__enter__.return_value = response
-    response.headers = {"Content-Length": str(len(data))}
-    response.iter_content.return_value = chunks
-    monkeypatch.setattr(playback.requests, "get", lambda *a, **k: response)
+    def get(url, **_kwargs):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        if url.endswith(".sha256"):
+            response.text = f"{site.sha256}  vlc-3.0.24-win64.zip\n"
+        else:
+            response.headers = {"Content-Length": str(len(site.data))}
+            response.iter_content.return_value = [site.data[i : i + 1000] for i in range(0, len(site.data), 1000)]
+        return response
+
+    monkeypatch.setattr(playback.requests, "get", get)
     monkeypatch.setattr(playback, "_portable_vlc_version", lambda arch: "3.0.24")
+    return site
 
+
+def test_download_reports_its_progress(portable_root, videolan):
     seen = []
     path = playback._ensure_portable_vlc("win64", seen.append)
 
     assert path is not None and (path / "libvlc.dll").exists()
+    assert path == playback._find_portable_vlc("win64"), "found again without the network next time"
     assert seen == sorted(seen) and seen[-1] == 100
+
+
+def test_a_download_that_does_not_match_its_checksum_is_refused(portable_root, videolan):
+    """The archive comes from a mirror and its DLLs are loaded into Plexible."""
+    videolan.sha256 = "0" * 64
+    assert playback._ensure_portable_vlc("win64") is None
+    assert list((portable_root / "win64").iterdir()) == []
+
+
+def test_a_half_unpacked_copy_is_not_used(portable_root, videolan):
+    half = portable_root / "win64" / "vlc-3.0.24-win64" / "vlc-3.0.24"
+    half.mkdir(parents=True)
+    (half / "libvlc.dll").write_bytes(b"")
+    assert playback._find_portable_vlc("win64") is None
+    path = playback._ensure_portable_vlc("win64")
+    assert path is not None and (path / "plugins" / "a.dll").exists(), "replaced by a complete copy"
 
 
 def test_progress_is_spoken_a_quarter_at_a_time(monkeypatch):
@@ -113,7 +145,7 @@ def test_play_without_vlc_starts_the_download_instead_of_failing(monkeypatch):
         _notify_timeline_state=MagicMock(),
         _halt_current_playback=MagicMock(),
         _start_offset=lambda media: 0,
-        _play_with_libvlc=_no_network,
+        _ensure_libvlc=_no_network,
     )
     media = SimpleNamespace(stream_url="http://server/stream", browser_url=None, resume_offset=0)
 
@@ -134,6 +166,7 @@ def test_no_streaming_status_while_vlc_downloads():
         _selected_playlist=None,
         _selected_object=None,
         _service=None,
+        _play_request_token=0,
         _schedule_progress_flush=MagicMock(),
         _playback_panel=SimpleNamespace(play=lambda media: "downloading"),
         _set_status=MagicMock(),

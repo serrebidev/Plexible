@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import importlib
 import os
 import re
@@ -9,6 +10,7 @@ import zipfile
 import struct
 import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
@@ -69,8 +71,10 @@ def _portable_vlc_base_dir() -> Path:
 
 
 def _locate_extracted_libvlc(root: Path) -> Optional[Path]:
+    """Folder of a complete VLC below ``root``; an unpack that was cut short has parts missing."""
     for candidate in root.rglob("libvlc.dll"):
-        return candidate.parent
+        if (candidate.parent / "libvlccore.dll").exists() and (candidate.parent / "plugins").is_dir():
+            return candidate.parent
     return None
 
 
@@ -91,7 +95,7 @@ def _find_portable_vlc(arch: str) -> Optional[Path]:
         return None
     for folder in sorted(arch_dir.glob(f"vlc-*-{arch}"), key=lambda p: _version_key(p.name), reverse=True):
         lib_dir = _locate_extracted_libvlc(folder)
-        if lib_dir and (lib_dir / "libvlc.dll").exists():
+        if lib_dir:
             return lib_dir
     return None
 
@@ -116,12 +120,22 @@ def _ensure_portable_vlc(
         return existing
     version = _portable_vlc_version(arch)
     target_dir = base_dir / arch / f"vlc-{version}-{arch}"
-    url = f"https://get.videolan.org/vlc/{version}/{arch}/vlc-{version}-{arch}.zip"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    tmp_zip = target_dir / "vlc.zip"
+    archive_name = f"vlc-{version}-{arch}.zip"
+    work_dir = target_dir.with_name(f"partial-{uuid.uuid4().hex}")
+    tmp_zip = work_dir / "vlc.zip"
     try:
         print(f"[LibVLC] Downloading portable VLC ({arch})...")
-        with requests.get(url, stream=True, timeout=30) as resp:
+        work_dir.mkdir(parents=True)
+        # The archive comes from a mirror, the checksum from VideoLAN itself.
+        with requests.get(
+            f"https://download.videolan.org/pub/videolan/vlc/{version}/{arch}/{archive_name}.sha256", timeout=30
+        ) as resp:
+            resp.raise_for_status()
+            expected_hash = resp.text.split()[0].lower()
+        hasher = hashlib.sha256()
+        with requests.get(
+            f"https://get.videolan.org/vlc/{version}/{arch}/{archive_name}", stream=True, timeout=30
+        ) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
@@ -130,22 +144,22 @@ def _ensure_portable_vlc(
                     if not chunk:
                         continue
                     fp.write(chunk)
+                    hasher.update(chunk)
                     done += len(chunk)
                     if progress and total:
                         progress(min(100, done * 100 // total))
+        if hasher.hexdigest() != expected_hash:
+            raise ValueError(f"{archive_name} does not match its published SHA-256")
         with zipfile.ZipFile(tmp_zip) as archive:
-            archive.extractall(target_dir)
-        lib_dir = _locate_extracted_libvlc(target_dir)
-        if lib_dir and (lib_dir / "libvlc.dll").exists():
-            return lib_dir
+            archive.extractall(work_dir / "vlc")
+        # Renamed only once complete, so a copy found later is never a partial one.
+        shutil.rmtree(target_dir, ignore_errors=True)
+        (work_dir / "vlc").rename(target_dir)
+        return _locate_extracted_libvlc(target_dir)
     except Exception as exc:  # noqa: BLE001
         print(f"[LibVLC] Portable VLC download failed: {exc}")
     finally:
-        if tmp_zip.exists():
-            try:
-                tmp_zip.unlink()
-            except Exception:
-                pass
+        shutil.rmtree(work_dir, ignore_errors=True)
     return None
 
 
@@ -216,6 +230,11 @@ PlaybackState = dict[str, object]
 SEEK_STEP_MS = 10000
 
 
+def _without_token(url: Optional[str]) -> str:
+    """The URL for the log: the token in it gives full access to the account."""
+    return re.sub(r"(X-Plex-Token=)[^&]+", r"\1...", url or "")
+
+
 class PlaybackPanel(TransparentContainer):
     """Playback surface using LibVLC with automatic native fallbacks."""
 
@@ -226,6 +245,7 @@ class PlaybackPanel(TransparentContainer):
         *,
         on_queue_activate: Optional[Callable[[int], None]] = None,
         on_skip: Optional[Callable[[int], None]] = None,
+        on_user_stop: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.SetAccessible(NamedAccessible(_("Playback Panel"), "pane"))
@@ -265,13 +285,12 @@ class PlaybackPanel(TransparentContainer):
         self._vlc_download_spoken = 0
         self._libvlc_candidates: list[str] = []
         self._libvlc_candidate_index = 0
-        self._libvlc_active_source: Optional[str] = None
         self._libvlc_check_attempts = 0
         self._libvlc_max_start_checks = 4
         self._vlc_event_manager: Optional["vlc.EventManager"] = None
-        self._vlc_error_callback: Optional[Callable[[object], None]] = None
         self._queue_activate_callback = on_queue_activate
         self._skip_callback = on_skip
+        self._user_stop_callback = on_user_stop
 
         self._header = wx.StaticText(self, label=_("Nothing is playing."))
         self._header.SetName(_("Playback Status"))
@@ -482,7 +501,7 @@ class PlaybackPanel(TransparentContainer):
 
         print(
             "[Playback] Requested stream -> "
-            f"direct={self._direct_url} fallback={self._browser_url}"
+            f"direct={_without_token(self._direct_url)} fallback={_without_token(self._browser_url)}"
         )
 
         if self._vlc_download_needed():
@@ -492,28 +511,13 @@ class PlaybackPanel(TransparentContainer):
             self._start_vlc_download(media)
             return "downloading"
 
-        mode = self._play_with_libvlc()
-        if mode == "libvlc":
-            self._set_mode(mode)
-            self._handle_playback_start(mode)
-            return mode
-
-        self._header.SetLabel(_("Unable to start playback for this item."))
-        wx.MessageBox(
-            _("Plexible could not start LibVLC playback for this item."),
-            _("Playback Error"),
-            wx.ICON_WARNING | wx.OK,
-            parent=self,
-        )
-        self._set_mode("stopped")
-        self._notify_timeline_reset()
-        self._current = None
-        self._direct_url = None
-        self._browser_url = None
-        # _set_mode() published its state while _current was still set; refresh
-        # so listeners do not keep reporting has_media for the failed item.
-        self._update_controls_enabled()
-        self._notify_state()
+        already_warned = self._libvlc_warning_shown
+        if self._ensure_libvlc():
+            self._libvlc_reset_candidates()
+            if self._start_next_source():
+                return "libvlc"
+        # _ensure_libvlc() explains a missing or wrong VLC in its own message.
+        self._fail_playback(show_message=already_warned or not self._libvlc_warning_shown)
         return "none"
 
     def set_queue_items(
@@ -622,12 +626,6 @@ class PlaybackPanel(TransparentContainer):
             self._queue_tree.SetFocus()
             return True
         return False
-
-    def focus_queue_from_metadata(self) -> bool:
-        """Handle metadata panel requests to move straight into the queue tree."""
-        if not self._queue_items or not self._queue_panel.IsShown():
-            return False
-        return self.focus_queue(self._queue_last_focus_index)
 
     def _on_queue_item_activated(self, event: wx.TreeEvent) -> None:
         item = event.GetItem()
@@ -826,10 +824,13 @@ class PlaybackPanel(TransparentContainer):
         return True
 
     def stop_playback(self) -> bool:
-        if self._current or self._mode != "stopped":
+        """Stop because the user asked; stop() alone is also the end of an item."""
+        active = bool(self._current or self._mode != "stopped")
+        if active:
             self.stop()
-            return True
-        return False
+        if self._user_stop_callback:
+            self._user_stop_callback()
+        return active
 
     def toggle_mute(self) -> bool:
         self._muted = not self._muted
@@ -848,9 +849,6 @@ class PlaybackPanel(TransparentContainer):
         if desired:
             return self._enter_fullscreen()
         return self._exit_fullscreen()
-
-    def toggle_fullscreen(self) -> bool:
-        return self.set_fullscreen(not self._fullscreen)
 
     def adjust_volume(self, delta: int) -> bool:
         return self.set_volume(self._volume + delta)
@@ -895,18 +893,6 @@ class PlaybackPanel(TransparentContainer):
         return True
 
     # ----------------------------------------------------------------- Event handlers
-
-    def _open_stream_externally(self, _event: wx.CommandEvent) -> None:
-        url = self._direct_url or self._browser_url
-        if not url:
-            wx.MessageBox(
-                _("No stream URL is available for this item."),
-                "Plexible",
-                wx.ICON_WARNING | wx.OK,
-                parent=self,
-            )
-            return
-        wx.LaunchDefaultBrowser(url)
 
     def _handle_play_char(self, event: wx.KeyEvent) -> None:
         self._handle_button_char(event, self._on_play_clicked, self._play_btn)
@@ -1119,31 +1105,28 @@ class PlaybackPanel(TransparentContainer):
             return
         self._detach_libvlc_events()
         self._vlc_event_manager = manager
-        if self._vlc_error_callback is None:
-            def _callback(event: object) -> None:
-                self._on_libvlc_error(event)
-            self._vlc_error_callback = _callback
+        player = self._vlc_player
+
+        def on_error(_event: object) -> None:
+            # Runs on a LibVLC thread.
+            wx.CallAfter(self._handle_libvlc_failure, "LibVLC reported an error while streaming.", player)
+
         try:
-            manager.event_attach(vlc.EventType.MediaPlayerEncounteredError, self._vlc_error_callback)
+            manager.event_attach(vlc.EventType.MediaPlayerEncounteredError, on_error)
         except Exception:
             pass
 
     def _detach_libvlc_events(self) -> None:
-        if self._vlc_event_manager and self._vlc_error_callback and vlc is not None:
+        if self._vlc_event_manager and vlc is not None:
             try:
-                self._vlc_event_manager.event_detach(vlc.EventType.MediaPlayerEncounteredError, self._vlc_error_callback)
+                self._vlc_event_manager.event_detach(vlc.EventType.MediaPlayerEncounteredError)
             except Exception:
                 pass
         self._vlc_event_manager = None
 
-    def _on_libvlc_error(self, _event: object = None) -> None:
-        print("[LibVLC] Encountered playback error; stopping playback.")
-        wx.CallAfter(self._handle_libvlc_failure, "LibVLC reported an error while streaming.", False, True)
-
     def _clear_libvlc_candidates(self) -> None:
         self._libvlc_candidates = []
         self._libvlc_candidate_index = 0
-        self._libvlc_active_source = None
 
     def _halt_current_playback(self) -> None:
         self._stop_libvlc_only()
@@ -1152,69 +1135,24 @@ class PlaybackPanel(TransparentContainer):
         self._notify_timeline_reset()
         self._clear_libvlc_candidates()
 
-    def _play_with_libvlc(self, force_message: bool = False) -> str:
-        if not (self._direct_url or self._browser_url):
-            if force_message:
-                wx.MessageBox(
-                    _("No stream URL is available for LibVLC playback."),
-                    "Plexible",
-                    wx.ICON_WARNING | wx.OK,
-                    parent=self,
-                )
-            return "none"
-        if not self._ensure_libvlc():
-            if force_message and not self._libvlc_warning_shown:
-                wx.MessageBox(
-                    _("LibVLC is not available. Install VLC and ensure python-vlc can locate it."),
-                    "Plexible",
-                    wx.ICON_WARNING | wx.OK,
-                    parent=self,
-                )
-                self._libvlc_warning_shown = True
-            return "none"
-
-        self._libvlc_reset_candidates()
-        attempted = False
-        while True:
-            stream_source = self._libvlc_next_source()
-            if not stream_source:
-                if force_message:
-                    message = (
-                        _("LibVLC was unable to start playback for this item.")
-                        if attempted
-                        else _("LibVLC could not find a playable stream for this item.")
-                    )
-                    wx.MessageBox(
-                        message,
-                        "Plexible",
-                        wx.ICON_WARNING | wx.OK,
-                        parent=self,
-                    )
-                return "none"
-            attempted = True
-            if self._start_libvlc(stream_source):
-                return "libvlc"
-
     def _libvlc_reset_candidates(self) -> None:
         self._clear_libvlc_candidates()
-        seen = set()
-        if self._direct_url:
-            seen.add(self._direct_url)
-            self._libvlc_candidates.append(self._direct_url)
-        if self._browser_url and self._browser_url not in seen:
-            self._libvlc_candidates.append(self._browser_url)
+        self._libvlc_candidates = list(dict.fromkeys(url for url in (self._direct_url, self._browser_url) if url))
 
-    def _libvlc_next_source(self) -> Optional[str]:
+    def _start_next_source(self) -> bool:
+        """Start the next address of the current item; False when none is left.
+
+        Addresses are not tested first: that took up to 3 s each on the GUI
+        thread, and LibVLC reports the same failures through its error event.
+        """
         while self._libvlc_candidate_index < len(self._libvlc_candidates):
-            candidate = self._libvlc_candidates[self._libvlc_candidate_index]
+            source = self._libvlc_candidates[self._libvlc_candidate_index]
             self._libvlc_candidate_index += 1
-            if not self._probe_stream(candidate):
-                print(f"[LibVLC] Probe failed for {self._describe_stream_source(candidate)} stream.")
-                continue
-            self._libvlc_active_source = candidate
-            return candidate
-        self._libvlc_active_source = None
-        return None
+            if self._start_libvlc(source):
+                self._set_mode("libvlc")
+                self._handle_playback_start("libvlc")
+                return True
+        return False
 
     def _describe_stream_source(self, url: str) -> str:
         return "HLS" if "m3u8" in url.lower() else "Direct"
@@ -1226,7 +1164,7 @@ class PlaybackPanel(TransparentContainer):
         if self._vlc_instance is None or self._vlc_player is None:
             return False
         descriptor = self._describe_stream_source(stream_source)
-        print(f"[LibVLC] Starting {descriptor} stream: {stream_source}")
+        print(f"[LibVLC] Starting {descriptor} stream: {_without_token(stream_source)}")
         media = self._vlc_instance.media_new(stream_source)  # type: ignore[union-attr]
         if "m3u8" in stream_source.lower():
             media.add_option(":network-caching=2000")
@@ -1245,7 +1183,6 @@ class PlaybackPanel(TransparentContainer):
             media.release()
         except Exception:
             pass
-        self._libvlc_active_source = stream_source
         self._vlc_player.audio_set_volume(self._volume)  # type: ignore[union-attr]
         self._vlc_player.audio_set_mute(self._muted)  # type: ignore[union-attr]
         header_title = self._current.title if self._current else _("Media")
@@ -1265,21 +1202,6 @@ class PlaybackPanel(TransparentContainer):
         self._libvlc_check_attempts = 0
         self._schedule_libvlc_check()
         return True
-
-    def _probe_stream(self, url: str) -> bool:
-        try:
-            resp = requests.get(
-                url,
-                stream=True,
-                timeout=3,
-                verify=False,
-                headers={"User-Agent": APP_USER_AGENT},
-            )
-            resp.close()
-            return resp.ok
-        except requests.RequestException as exc:
-            print(f"[LibVLC] Probe error for {self._describe_stream_source(url)} stream: {exc}")
-            return False
 
     def _prepare_libvlc_environment(self, force: bool = False) -> None:
         if self._libvlc_env_prepared and not force:
@@ -1470,28 +1392,41 @@ class PlaybackPanel(TransparentContainer):
                 self._libvlc_check_attempts += 1
                 self._schedule_libvlc_check(2000)
                 return
-        print(f"[LibVLC] Player state after launch: {state}")
-        self._handle_libvlc_failure("LibVLC could not start playback.", False, True)
+        if state == vlc.State.Ended and 0 < self._current_duration() - self._resume_offset <= 15_000:
+            # A short clip that is simply over; _poll_timeline() reports its end.
+            return
+        self._handle_libvlc_failure(f"LibVLC could not start playback (state {state}).", self._vlc_player)
 
     # ----------------------------------------------------------------- UI helpers
 
-    def _handle_libvlc_failure(self, reason: str, _allow_external: bool, alert_user: bool) -> None:
-        if not self._current:
+    def _handle_libvlc_failure(self, reason: str, player: object) -> None:
+        """Try the next address, or give up. ``player`` is the one that failed."""
+        # The error event, the start check and the timeline poll can all report
+        # the same failure, also after another item has started.
+        if not self._current or player is None or player is not self._vlc_player:
             return
         print(f"[LibVLC] {reason}")
         self._stop_libvlc_only()
-        self._exit_fullscreen()
-        self._libvlc_active_source = None
-        if alert_user:
+        self._resume_offset = max(self._resume_offset, self._last_timeline_position)
+        if not self._start_next_source():
+            self._fail_playback()
+
+    def _fail_playback(self, show_message: bool = True) -> None:
+        if self._last_timeline_position > 0:
+            self._notify_timeline_state("stopped", self._last_timeline_position, self._current_duration())
+        self._halt_current_playback()
+        self._current = None
+        self._direct_url = None
+        self._browser_url = None
+        self._header.SetLabel(_("Unable to start playback for this item."))
+        self._set_mode("stopped")
+        if show_message:
             wx.MessageBox(
-                _("LibVLC could not play this item."),
-                "Plexible",
+                _("Plexible could not start LibVLC playback for this item."),
+                _("Playback Error"),
                 wx.ICON_WARNING | wx.OK,
                 parent=self,
             )
-        self._header.SetLabel(_("Unable to start playback."))
-        self._set_mode("stopped")
-        self._notify_timeline_reset()
 
     def _set_mode(self, mode: str) -> None:
         self._mode = mode
@@ -1605,7 +1540,8 @@ class PlaybackPanel(TransparentContainer):
         if position is None:
             position = self._current_position()
         duration = self._current_duration()
-        self._notify_timeline_state("playing", max(0, int(position)), duration, sync=sync)
+        state = "paused" if self._is_paused else "playing"
+        self._notify_timeline_state(state, max(0, int(position)), duration, sync=sync)
 
     def _handle_playback_start(self, mode: str) -> None:
         if not self._current:
@@ -1805,8 +1741,7 @@ class PlaybackPanel(TransparentContainer):
             self._notify_timeline_state("stopped", final_position, duration)
             wx.CallAfter(self.stop)
         elif state == vlc.State.Error:
-            self._notify_timeline_state("stopped", position, duration)
-            wx.CallAfter(self._handle_libvlc_failure, "LibVLC reported an error while streaming.", False, True)
+            self._handle_libvlc_failure("LibVLC reported an error while streaming.", self._vlc_player)
         else:
             self._start_timeline_poll()
 
