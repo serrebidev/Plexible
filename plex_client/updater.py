@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 import uuid
 from dataclasses import dataclass
@@ -190,13 +191,13 @@ def _verify_authenticode(exe_path: Path, allowed_thumbprints: Iterable[str]) -> 
     payload = (result.stdout or "").strip()
     try:
         data = json.loads(payload) if payload else {}
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         raise UpdateError(
             _(
                 "Authenticode verification failed: {details}",
                 details=payload or _("Invalid signature output."),
             )
-        )
+        ) from exc
     status = str(data.get("Status") or "").strip()
     status_message = str(data.get("StatusMessage") or "").strip()
     thumbprint = _normalize_thumbprint(data.get("Thumbprint"))
@@ -215,6 +216,34 @@ def _verify_authenticode(exe_path: Path, allowed_thumbprints: Iterable[str]) -> 
     if thumbprint:
         message = _("{message} (thumbprint {thumbprint})", message=message, thumbprint=thumbprint)
     raise UpdateError(message)
+
+
+def _launch_helper(
+    helper: Path, install_dir: Path, staging_dir: Path, backup_dir: Path, exe_name: str, pid: int
+) -> subprocess.Popen:
+    """Start the batch file that replaces the app once process ``pid`` has ended."""
+    arguments = " ".join(f'"{value}"' for value in (helper, install_dir, staging_dir, backup_dir, exe_name, pid))
+    # One string, not a list: cmd removes the outer quotes of what follows /c, so
+    # a list lost the quotes around a path containing a space.
+    # shortcut: "%NAME%" in a folder name is still expanded by cmd; drop the batch file if that ever matters.
+    return subprocess.Popen(f'cmd /d /s /c "{arguments}"', creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def remove_old_update_files() -> None:
+    """Delete downloads, unpacked copies and backups left by earlier updates (about 280 MB each)."""
+    # Another Plexible window may be downloading an update right now.
+    cutoff = time.time() - 3600
+    root = _get_update_root()
+    for path in [*root.glob("downloads/*"), *root.glob("staging/*"), *root.glob("backup/*")]:
+        try:
+            if path.stat().st_mtime > cutoff:
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as exc:
+            print(f"[Updater] Unable to remove {path}: {exc}")
 
 
 class UpdateManager:
@@ -238,6 +267,10 @@ class UpdateManager:
 
     def set_auto_check_enabled(self, enabled: bool) -> None:
         self._config.set_auto_check_updates(enabled)
+
+    def clean_up_in_background(self) -> None:
+        if self._is_frozen() and sys.platform == "win32":
+            threading.Thread(target=remove_old_update_files, name="PlexibleUpdateCleanup", daemon=True).start()
 
     def schedule_auto_check(self, delay_ms: int = 2500) -> None:
         if self._auto_check_scheduled or not self.is_auto_check_enabled():
@@ -335,18 +368,7 @@ class UpdateManager:
         try:
             helper_path = self._prepare_helper(staging_dir)
             install_dir = Path(sys.executable).resolve().parent
-            args = [
-                "cmd",
-                "/c",
-                str(helper_path),
-                str(install_dir),
-                str(staging_dir),
-                str(backup_dir),
-                APP_EXE_NAME,
-                str(os.getpid()),
-            ]
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen(args, creationflags=creation_flags)
+            _launch_helper(helper_path, install_dir, staging_dir, backup_dir, APP_EXE_NAME, os.getpid())
         except Exception as exc:  # noqa: BLE001
             self._show_message(_("Failed to launch updater:\n{error}", error=exc))
             return
@@ -443,7 +465,8 @@ class UpdateManager:
                     download_url = str(asset.get("browser_download_url") or "").strip()
                     break
 
-        if not asset_name or not download_url or not sha256:
+        # The name becomes a file name on this computer, so it must not hold a path.
+        if not asset_name or Path(asset_name).name != asset_name or not download_url or not sha256:
             raise UpdateError(_("Update manifest is missing required fields."))
 
         return UpdateInfo(
