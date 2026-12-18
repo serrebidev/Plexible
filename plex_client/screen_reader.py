@@ -110,10 +110,3 @@ def _controller_candidates() -> List[Path]:
             if path.is_file():
                 found.append(path)
     return found
-
-
-def _reset_for_tests() -> None:
-    global _nvda_dll, _load_attempted
-    with _lock:
-        _nvda_dll = None
-        _load_attempted = False

@@ -36,7 +36,8 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 4. Control playback using the toolbar above the video surface or the **Player** menu (play/pause, stop, volume slider, mute, and player selection). Use **File > Global Search...** (`Ctrl+F`) to find content quickly, or **File > Change Server...** to switch Plex servers.
 
 ## Development Notes
-- Configuration and the Plex authentication token are stored in `config.json` in the project root (next to `main.py`).
+- Configuration and the Plex authentication token are stored in `config.json` next to `main.py` (or next to `Plexible.exe`). If that folder is read-only, Plexible uses `%APPDATA%\Plexible` on Windows, `~/Library/Application Support/Plexible` on macOS and `$XDG_CONFIG_HOME/Plexible` (normally `~/.config/Plexible`) on Linux. `PLEXIBLE_CONFIG_DIR` overrides all of these.
+- A damaged `config.json` is kept as `config.json.bad` and replaced with a fresh one.
 - The client id persists between runs to avoid repeated approval prompts.
 - Playback uses the Plex stream URLs directly. Depending on codecs installed locally, videos may sometimes fall back to Plex's transcoding pipeline.
 
@@ -51,7 +52,7 @@ To add or fix a translation:
 ## Troubleshooting
 - If playback does not start, confirm that the stream URL opens in your default browser. Some file types may require additional codecs in Windows.
 - LibVLC playback requires a local VLC installation that Python can discover. Install [VLC](https://www.videolan.org/vlc/) and, if needed, set `VLC_PATH` (for the desktop app) or `PYTHON_VLC_MODULE_PATH` to point at the VLC installation directory.
-- For MPC-HC/BE fallback, install MPC-HC (or MPC-BE) and optionally set `MPC_PATH` to the player executable.
+- If Plex cannot be reached at startup, you stay signed in and Plexible keeps trying. Press `F5` to try again at once.
 - Signing out clears the cached token. If your token expires, simply sign out and sign back in.
 
 ### Building

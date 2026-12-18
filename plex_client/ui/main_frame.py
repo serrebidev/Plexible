@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
 import wx
 
@@ -147,9 +147,6 @@ class SearchResultsDialog(wx.Dialog):
         self._flush_pending_hits()
         self._closed = True
         super().EndModal(retCode)
-
-    def add_hit(self, hit: SearchHit, label: str) -> None:
-        self.add_hits([(hit, label)])
 
     def add_hits(self, entries: Iterable[Tuple[SearchHit, str]]) -> None:
         if self._closed:
@@ -576,6 +573,20 @@ from .playback import PlaybackPanel, SEEK_STEP_MS
 from .wx_language import menu_shortcut
 
 
+def _server_id(item: object) -> str:
+    """The server an item came from. The service may already be connected to another one."""
+    return str(getattr(getattr(item, "_server", None), "machineIdentifier", None) or "")
+
+
+def _next_radio_track(service: PlexService, session: RadioSession) -> Optional[Tuple[PlayableMedia, int]]:
+    """The queue's next playable track. Talks to the server: call it from a worker thread."""
+    try:
+        session.queue.refresh()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Radio] Unable to refresh the queue: {exc}")
+    return service.next_radio_track(session)
+
+
 class MainFrame(wx.Frame):
     """Primary application window that orchestrates Plex authentication and playback."""
 
@@ -598,7 +609,8 @@ class MainFrame(wx.Frame):
         self._service: Optional[PlexService] = None
         self._account: Optional[MyPlexAccount] = None
         self._busy_info: Optional[wx.BusyInfo] = None
-        self._pending_selection: Optional[SearchHit] = None
+        self._account_loading: bool = False
+        self._account_retry_timer: Optional[wx.CallLater] = None
         self._queue_refresh_timer: Optional[wx.CallLater] = None
         self._last_queue_play_key: Optional[str] = None
         self._timeline_threads: list[threading.Thread] = []
@@ -609,7 +621,8 @@ class MainFrame(wx.Frame):
         self._closing: bool = False
         self._progress_flush_active: bool = False
         self._progress_flush_timer: Optional[wx.CallLater] = None
-        self._last_positions: Dict[str, int] = {}
+        # Keyed by (server id, rating key): rating keys repeat between servers.
+        self._last_positions: Dict[Tuple[str, str], int] = {}
         self._selected_playlist: Optional[PlexObject] = None
         self._playlist_launching: bool = False
         self._active_playlist_key: Optional[str] = None
@@ -629,6 +642,7 @@ class MainFrame(wx.Frame):
         self._active_queue_session: Optional[RadioSession] = None
         self._queue_last_focus_index: int = -1
         self._playable_request_token: int = 0
+        self._play_request_token: int = 0
         self._reset_autoplay_state()
 
         self._build_menu()
@@ -678,6 +692,7 @@ class MainFrame(wx.Frame):
             config,
             on_queue_activate=self._handle_queue_activate,
             on_skip=self._handle_skip,
+            on_user_stop=self._handle_user_stop,
         )
         self._playback_panel.set_state_listener(self._on_playback_state_change)
         self._playback_panel.set_timeline_callback(self._handle_timeline_update)
@@ -706,6 +721,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_CLOSE, self._on_close)
         self._initialise_account()
         self._refresh_player_menu()
+        self._update_manager.clean_up_in_background()
         self._update_manager.schedule_auto_check()
 
     def _build_menu(self) -> None:
@@ -872,19 +888,49 @@ class MainFrame(wx.Frame):
         self._set_status(status)
 
     def _initialise_account(self) -> None:
-        try:
-            account = self._auth.load_saved_account()
-        except AuthError as exc:
-            self._set_status(str(exc))
-            self._auth.sign_out()
-            self._update_menu_state()
+        """Sign in with the saved token, in the background."""
+        self._cancel_account_retry_timer()
+        if self._account or self._account_loading or self._closing:
             return
+        self._account_loading = True
 
+        def worker() -> None:
+            account: Optional[MyPlexAccount] = None
+            error: Optional[Exception] = None
+            try:
+                account = self._auth.load_saved_account()
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            wx.CallAfter(self._on_saved_account, account, error)
+
+        threading.Thread(target=worker, name="PlexSavedSignIn", daemon=True).start()
+
+    def _on_saved_account(self, account: Optional[MyPlexAccount], error: Optional[Exception]) -> None:
+        self._account_loading = False
+        if self._closing or self._account:
+            return
         if account:
             self._set_account(account)
-        else:
+            return
+        self._update_menu_state()
+        if error is None:
             self._set_status(_("Sign in to begin."))
-            self._update_menu_state()
+            return
+        if isinstance(error, AuthError):
+            self._set_status(str(error))
+            return
+        # No connection: the saved token is still good. Say so once, then retry
+        # silently so the screen reader does not repeat it every time.
+        print(f"[Auth] Unable to reach Plex: {error}")
+        message = _("Unable to reach Plex. Plexible will keep trying. Press F5 to try again now.")
+        if self._status_message != message:
+            self._set_status(message)
+        self._account_retry_timer = wx.CallLater(30_000, self._initialise_account)
+
+    def _cancel_account_retry_timer(self) -> None:
+        if self._account_retry_timer:
+            self._account_retry_timer.Stop()
+        self._account_retry_timer = None
 
     def _set_account(self, account: MyPlexAccount) -> None:
         self._account = account
@@ -893,32 +939,39 @@ class MainFrame(wx.Frame):
         self._update_menu_state()
         self._load_libraries_async()
 
-    def _load_libraries_async(self, retry_count: int = 0) -> None:
-        if not self._service or self._closing:
+    def _load_libraries_async(self, retry_count: int = 0, *, refresh: bool = False) -> None:
+        service = self._service
+        if not service or self._closing:
             return
         max_retries = 2
 
+        def finish(handler: Callable[..., None], *args: object) -> None:
+            # The user may have signed out while the server was answering.
+            if service is self._service:
+                handler(*args)
+
         def worker() -> None:
             try:
-                server = self._service.ensure_server()
-                libraries = list(self._service.libraries())
+                server = service.ensure_server()
+                libraries = list(service.libraries(refresh=refresh))
             except Exception as exc:  # noqa: BLE001
                 if retry_count < max_retries and not self._closing:
                     print(f"[MainFrame] Library load failed (attempt {retry_count + 1}), retrying...: {exc}")
-                    wx.CallAfter(lambda: self._set_status(
+                    wx.CallAfter(
+                        finish,
+                        self._set_status,
                         _(
                             "Connection failed — retrying ({attempt}/{total})…",
                             attempt=retry_count + 1,
                             total=max_retries,
-                        )
-                    ))
+                        ),
+                    )
                     time.sleep(2)
-                    wx.CallAfter(lambda: self._load_libraries_async(retry_count + 1))
+                    wx.CallAfter(finish, lambda: self._load_libraries_async(retry_count + 1, refresh=refresh))
                     return
-                wx.CallAfter(self._handle_library_error, exc)
+                wx.CallAfter(finish, self._handle_library_error, exc)
                 return
-            wx.CallAfter(self._handle_libraries_loaded, server, libraries,
-                         self._service._last_connect_fallback if self._service else False)
+            wx.CallAfter(finish, self._handle_libraries_loaded, server, libraries, service._last_connect_fallback)
 
         threading.Thread(target=worker, name="PlexLibraryLoader", daemon=True).start()
         if retry_count == 0:
@@ -988,36 +1041,37 @@ class MainFrame(wx.Frame):
             self._queues_panel.show_placeholders(_("Sign in to see your queue."), _("Sign in to see your queue."))
             return
 
-        self._queues_panel.show_placeholders(_("Loading..."), _("Loading..."))
+        self._queues_panel.show_message_if_empty(_("Loading..."))
+        service = self._service
 
         def worker() -> None:
             try:
-                continue_items, up_next_items = self._service.watch_queues()  # type: ignore[union-attr]
+                continue_items, up_next_items = service.watch_queues()
                 continue_items = self._merge_pending_progress(continue_items)
             except Exception as exc:  # noqa: BLE001
                 print(f"[Queues] Unable to load queues: {exc}")
-                wx.CallAfter(self._apply_watch_queues, None, None)
+                wx.CallAfter(self._apply_watch_queues, service, None, None)
                 return
-            wx.CallAfter(self._apply_watch_queues, continue_items, up_next_items)
+            wx.CallAfter(self._apply_watch_queues, service, continue_items, up_next_items)
 
         threading.Thread(target=worker, name="PlexQueueLoader", daemon=True).start()
 
     def _apply_watch_queues(
         self,
+        service: PlexService,
         continue_items: Optional[List[PlayableMedia]],
         up_next_items: Optional[List[PlayableMedia]],
     ) -> None:
         # Runs on the UI thread after the loader finishes; the frame may already be
         # gone by then, and touching the panel would hit a deleted C++ object.
-        if self._closing or not hasattr(self, "_queues_panel"):
+        if self._closing or not hasattr(self, "_queues_panel") or service is not self._service:
             return
         if continue_items is None or up_next_items is None:
-            self._queues_panel.show_placeholders(
-                _("Unable to load queues. Try again shortly."),
-                _("Unable to load queues. Try again shortly."),
-            )
+            self._queues_panel.show_message_if_empty(_("Unable to load queues. Try again shortly."))
             return
-        self._queues_panel.update_lists(continue_items, up_next_items)
+        default = self._queues_panel.update_lists(continue_items, up_next_items)
+        if default and self._metadata_panel.is_empty():
+            self._handle_queue_selection(default)
 
     def _handle_selection(self, plex_object: Optional[object]) -> None:
         self._selected_object = plex_object
@@ -1417,26 +1471,65 @@ class MainFrame(wx.Frame):
         self._collection_dialog = None
         self._collection_dialog_identifier = None
 
-    def _play_collection_item(self, item: PlexObject) -> None:
-        if not self._service:
-            wx.Bell()
-            return
-        try:
-            playable = self._service.resolve_playable(item)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[Collection] Unable to resolve playable item: {exc}")
-            playable = None
-        if not playable:
-            wx.Bell()
-            self._metadata_panel.set_status_message(_("Unable to play the selected collection item."))
-            return
-        self._selected_object = item
-        self._selected_playable = playable
-        self._metadata_panel.update_content(item, playable)
-        self._metadata_panel.set_radio_state(visible=False)
-        self._focus_navigation_on_item(item)
-        self._start_playback(playable)
+    def _play_in_background(
+        self,
+        look_up: Callable[[PlexService], Any],
+        play: Callable[[Any, Optional[Exception]], None],
+    ) -> None:
+        """Run ``look_up`` on a worker thread, then ``play(result, error)`` on the GUI thread.
 
+        Dropped when the user has started something else, pressed Stop, or
+        changed server or account in the meantime.
+        """
+        service = self._service
+        if not service:
+            wx.Bell()
+            return
+        # Otherwise autoplay could start, and win, while this is being looked up.
+        self._handle_user_stop()
+        token = self._play_request_token
+        running = [True]
+
+        def is_current() -> bool:
+            return not self._closing and token == self._play_request_token and service is self._service
+
+        def finish(result: Any, error: Optional[Exception]) -> None:
+            running[0] = False
+            if is_current():
+                play(result, error)
+
+        def worker() -> None:
+            result: Any = None
+            error: Optional[Exception] = None
+            try:
+                result = look_up(service)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Playback] Unable to prepare playback: {exc}")
+                error = exc
+            wx.CallAfter(finish, result, error)
+
+        def still_waiting() -> None:
+            if running[0] and is_current():
+                self._set_status(_("Loading playback details..."))
+
+        threading.Thread(target=worker, name="PlexPlayRequest", daemon=True).start()
+        # Only worth saying when the server is slow.
+        wx.CallLater(1000, still_waiting)
+
+    def _play_collection_item(self, item: PlexObject) -> None:
+        def play(playable: Optional[PlayableMedia], _error: Optional[Exception]) -> None:
+            if not playable:
+                wx.Bell()
+                self._metadata_panel.set_status_message(_("Unable to play the selected collection item."))
+                return
+            self._selected_object = item
+            self._selected_playable = playable
+            self._metadata_panel.update_content(item, playable)
+            self._metadata_panel.set_radio_state(visible=False)
+            self._focus_navigation_on_item(item)
+            self._start_playback(playable)
+
+        self._play_in_background(lambda service: service.resolve_playable(item), play)
 
     def _handle_radio_action(self) -> None:
         if self._radio_loading:
@@ -1468,6 +1561,9 @@ class MainFrame(wx.Frame):
         if not self._service:
             wx.Bell()
             return
+        service = self._service
+        self._handle_user_stop()
+        play_token = self._play_request_token
         self._set_status(_("Starting {name}…", name=option.label))
         self._metadata_panel.set_radio_state(
             visible=True,
@@ -1479,14 +1575,14 @@ class MainFrame(wx.Frame):
 
         def worker(selected: RadioOption, token: int) -> None:
             try:
-                media, session = self._service.start_radio_option(selected)
+                media, session = service.start_radio_option(selected)
                 error: Optional[str] = None
             except Exception as exc:  # noqa: BLE001
                 print(f"[Radio] Unable to start {selected.label}: {exc}")
                 media = None
                 session = None
                 error = str(exc)
-            wx.CallAfter(self._finish_radio_start, token, selected, media, session, error)
+            wx.CallAfter(self._finish_radio_start, token, play_token, selected, media, session, error)
 
         threading.Thread(
             target=worker,
@@ -1498,6 +1594,7 @@ class MainFrame(wx.Frame):
     def _finish_radio_start(
         self,
         token: int,
+        play_token: int,
         option: RadioOption,
         media: Optional[PlayableMedia],
         session: Optional[RadioSession],
@@ -1514,6 +1611,8 @@ class MainFrame(wx.Frame):
             loading=False,
             tooltip=_("Open the radio menu.") if self._radio_options else None,
         )
+        if play_token != self._play_request_token:
+            return
         if error or not media or not session:
             message = error or _("Unknown error.")
             wx.MessageBox(
@@ -1529,40 +1628,43 @@ class MainFrame(wx.Frame):
         self._queue_manual_play(media)
         self._set_status(_("Streaming {title} ({description})", title=media.title, description=session.description))
 
-    def _start_playlist_session(self, playlist: PlexObject) -> bool:
-        if not self._service:
-            wx.Bell()
-            return False
-        try:
-            media, session = self._service.start_playlist(playlist)
-        except Exception as exc:  # noqa: BLE001
-            wx.MessageBox(
-                _(
-                    "Unable to start playlist '{title}':\n{error}",
-                    title=getattr(playlist, "title", None) or _("Playlist"),
-                    error=exc,
-                ),
-                "Plexible",
-                wx.ICON_ERROR | wx.OK,
-                parent=self,
-            )
-            return False
+    def _start_playlist_session(self, playlist: PlexObject) -> None:
+        def play(result: Optional[Tuple[PlayableMedia, RadioSession]], error: Optional[Exception]) -> None:
+            if result is None:
+                wx.MessageBox(
+                    _(
+                        "Unable to start playlist '{title}':\n{error}",
+                        title=getattr(playlist, "title", None) or _("Playlist"),
+                        error=error,
+                    ),
+                    "Plexible",
+                    wx.ICON_ERROR | wx.OK,
+                    parent=self,
+                )
+                return
+            media, session = result
+            self._start_queue_media(media, session)
+            self._metadata_panel.update_content(media.item, media)
+            self._metadata_panel.set_radio_state(visible=False)
+            self._radio_options = []
+            self._update_queue_display(session, media, focus=False, highlight_index=session.current_index)
+            playlist_key = getattr(playlist, "ratingKey", None)
+            self._active_playlist_key = str(playlist_key) if playlist_key is not None else None
+            self._set_status(_("Streaming {title} (Playlist)", title=media.title))
+
+        self._play_in_background(lambda service: service.start_playlist(playlist), play)
+
+    def _start_queue_media(self, media: PlayableMedia, session: RadioSession, index: Optional[int] = None) -> None:
+        """Play one item of a queue without dropping the queue or restarting the playlist."""
+        was_launching = self._playlist_launching
         self._playlist_launching = True
         try:
             self._start_playback(media, preserve_queue=True)
         finally:
-            self._playlist_launching = False
-        self._metadata_panel.update_content(media.item, media)
-        self._metadata_panel.set_radio_state(visible=False)
-        self._radio_options = []
-        self._register_radio_session(media, session)
-        self._update_queue_display(session, media, focus=False, highlight_index=session.current_index)
+            self._playlist_launching = was_launching
+        self._register_radio_session(media, session, pending_index=index)
         self._queue_manual_play(media)
         self._selected_playable = media
-        playlist_key = getattr(playlist, "ratingKey", None)
-        self._active_playlist_key = str(playlist_key) if playlist_key is not None else None
-        self._set_status(_("Streaming {title} (Playlist)", title=media.title))
-        return True
 
     def _register_radio_session(
         self,
@@ -1602,10 +1704,6 @@ class MainFrame(wx.Frame):
             self._playback_panel.clear_queue()
             self._queue_last_focus_index = -1
             return
-        try:
-            session.queue.refresh()
-        except Exception:
-            pass
         try:
             queue_items = list(session.queue.items)
         except Exception as exc:  # noqa: BLE001
@@ -1661,29 +1759,20 @@ class MainFrame(wx.Frame):
         if index < 0 or index >= len(queue_items):
             wx.Bell()
             return
-        try:
-            queue_item = self._service._ensure_queue_item_loaded(queue_items[index])
-            playable = self._service.to_playable(queue_item)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[Radio] Unable to resolve queue item {index}: {exc}")
-            wx.Bell()
-            return
-        if not playable:
-            wx.Bell()
-            return
-        session.current_index = index
-        was_launching = self._playlist_launching
-        self._playlist_launching = True
-        try:
-            self._start_playback(playable, preserve_queue=True)
-        finally:
-            self._playlist_launching = was_launching
-        self._register_radio_session(playable, session, pending_index=index)
-        self._metadata_panel.update_content(playable.item, playable)
-        self._metadata_panel.set_radio_state(visible=False)
-        self._queue_manual_play(playable)
-        self._selected_playable = playable
-        self._update_queue_display(session, playable, focus=True, highlight_index=index)
+
+        def look_up(service: PlexService) -> Optional[PlayableMedia]:
+            return service.to_playable(service._ensure_queue_item_loaded(queue_items[index]))
+
+        def play(playable: Optional[PlayableMedia], _error: Optional[Exception]) -> None:
+            if not playable:
+                wx.Bell()
+                return
+            self._start_queue_media(playable, session, index)
+            self._metadata_panel.update_content(playable.item, playable)
+            self._metadata_panel.set_radio_state(visible=False)
+            self._update_queue_display(session, playable, focus=True, highlight_index=index)
+
+        self._play_in_background(look_up, play)
 
     def _handle_skip(self, direction: int) -> None:
         """Skip to the next or previous track in the active queue/radio session."""
@@ -1691,44 +1780,26 @@ class MainFrame(wx.Frame):
         if not session or not self._service:
             wx.Bell()
             return
-        try:
-            queue_items = list(session.queue.items)
-        except Exception:
-            wx.Bell()
+        if direction < 0:
+            if session.current_index > 0:
+                self._handle_queue_activate(session.current_index - 1)
+            else:
+                wx.Bell()
             return
-        if not queue_items:
-            wx.Bell()
-            return
-        if direction > 0:
-            # Next: try next_radio_track first, then advance index
-            try:
-                result = self._service.next_radio_track(session)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[Radio] Unable to advance to the next track: {exc}")
-                result = None
-            if result:
-                next_media, next_index = result
-                session.current_index = next_index
-                was_launching = self._playlist_launching
-                self._playlist_launching = True
-                try:
-                    self._start_playback(next_media, preserve_queue=True)
-                finally:
-                    self._playlist_launching = was_launching
-                self._register_radio_session(next_media, session, pending_index=next_index)
-                self._metadata_panel.update_content(next_media.item, next_media)
-                self._queue_manual_play(next_media)
-                self._selected_playable = next_media
-                self._update_queue_display(session, next_media, focus=True, highlight_index=next_index)
-                self._set_status(_("Streaming {title} ({description})", title=next_media.title, description=session.description))
+
+        def play(result: Optional[Tuple[PlayableMedia, int]], _error: Optional[Exception]) -> None:
+            if not result:
+                wx.Bell()
                 return
-        elif direction < 0:
-            # Previous: go back one index in the queue
-            prev_index = max(0, session.current_index - 1)
-            if prev_index != session.current_index and prev_index < len(queue_items):
-                self._handle_queue_activate(prev_index)
-                return
-        wx.Bell()
+            media, index = result
+            self._start_queue_media(media, session, index)
+            self._metadata_panel.update_content(media.item, media)
+            self._update_queue_display(session, media, focus=True, highlight_index=index)
+            self._set_status(
+                _("Streaming {title} ({description})", title=media.title, description=session.description)
+            )
+
+        self._play_in_background(lambda service: _next_radio_track(service, session), play)
 
     def _clear_radio_session_for_key(self, key: str) -> None:
         session = self._radio_sessions.pop(key, None)
@@ -1743,33 +1814,6 @@ class MainFrame(wx.Frame):
         for pending_key, (pending_session, _pending_index) in list(self._radio_pending_sessions.items()):
             if pending_session is session or pending_key == key:
                 self._radio_pending_sessions.pop(pending_key, None)
-
-    def _prime_radio_autoplay(self, media: PlayableMedia, source_key: str) -> Optional[str]:
-        if not self._service:
-            return None
-        session = self._radio_sessions.get(source_key)
-        if not session:
-            return None
-        try:
-            result = self._service.next_radio_track(session)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[Radio] Unable to fetch next radio track: {exc}")
-            self._clear_radio_session_for_key(source_key)
-            return None
-        if not result:
-            self._clear_radio_session_for_key(source_key)
-            return None
-        next_media, next_index = result
-        next_key_raw = getattr(next_media.item, "ratingKey", None)
-        if next_key_raw is None:
-            return None
-        next_key = str(next_key_raw)
-        self._radio_pending_sessions[next_key] = (session, next_index)
-        self._autoplay_sources[source_key] = next_key
-        self._autoplay_candidates[next_key] = next_media
-        self._config.remove_pending_progress(next_key)
-        self._last_positions.pop(next_key, None)
-        return next_key
 
     def _on_navigation_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
@@ -1816,27 +1860,38 @@ class MainFrame(wx.Frame):
             self._start_radio_option(option)
             return True
         if isinstance(plex_object, PlexObject) and getattr(plex_object, "type", "") == "playlist":
-            return self._start_playlist_session(cast(PlexObject, plex_object))
-        playable: Optional[PlayableMedia] = None
+            self._start_playlist_session(cast(PlexObject, plex_object))
+            return True
+
+        def play(playable: Optional[PlayableMedia], _error: Optional[Exception] = None) -> None:
+            if not playable:
+                wx.Bell()
+                self._set_status(_("Nothing available to play."))
+                return
+            self._start_playback(playable)
+            self._queue_manual_play(playable)
+            if plex_object is self._selected_object:
+                self._selected_playable = playable
+
         if plex_object is self._selected_object and self._selected_playable:
-            playable = self._selected_playable
-        if not playable and not isinstance(plex_object, LibrarySection):
-            try:
-                playable = self._service.resolve_playable(cast(PlexObject, plex_object))
-            except Exception as exc:  # noqa: BLE001
-                print(f"[Playback] Unable to resolve selected media: {exc}")
-                playable = None
-        if not playable:
-            playable = self._first_playable_descendant(cast(PlexObject, plex_object))
-        if not playable:
-            return False
-        self._start_playback(playable)
-        self._queue_manual_play(playable)
-        if plex_object is self._selected_object:
-            self._selected_playable = playable
+            play(self._selected_playable)
+            return True
+
+        def look_up(service: PlexService) -> Optional[PlayableMedia]:
+            playable: Optional[PlayableMedia] = None
+            if not isinstance(plex_object, LibrarySection):
+                try:
+                    playable = service.resolve_playable(cast(PlexObject, plex_object))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Playback] Unable to resolve selected media: {exc}")
+            return playable or self._first_playable_descendant(service, cast(PlexObject, plex_object))
+
+        self._play_in_background(look_up, play)
         return True
 
     def _start_playback(self, media: PlayableMedia, *, preserve_queue: bool = False) -> None:
+        # This replaces anything still being looked up.
+        self._play_request_token += 1
         if not preserve_queue:
             self._active_queue_session = None
             self._nav_tree.set_queue_items([])
@@ -1851,53 +1906,20 @@ class MainFrame(wx.Frame):
                 playlist_key = getattr(playlist_obj, "ratingKey", None)
                 key_str = str(playlist_key) if playlist_key is not None else ""
                 if not key_str or key_str != (self._active_playlist_key or ""):
-                    if self._start_playlist_session(playlist_obj):
-                        return
-        rating_key = getattr(media.item, "ratingKey", None)
-        if self._service and rating_key:
-            pending = self._config.get_pending_entry(str(rating_key))
-            if pending:
-                try:
-                    position = int(pending.get("position", 0))
-                    duration = int(pending.get("duration", 0))
-                    state = str(pending.get("state", "playing") or "playing")
-                    if position > 0 and duration > 0:
-                        print(f"[Progress] flushing before playback {rating_key} pos={position}")
-                        applied_state, server_offset = self._service.update_progress_by_key(  # type: ignore[arg-type]
-                            str(rating_key),
-                            position,
-                            duration,
-                            state,
-                        )
-                        print(f"[Progress] pre-play flush applied state={applied_state} offset={server_offset}")
-                        if abs(server_offset - position) <= 2000 and self._config.remove_pending_progress(
-                            str(rating_key), expected=pending
-                        ):
-                            self._last_positions[str(rating_key)] = server_offset
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[Progress] Unable to pre-flush {rating_key}: {exc}")
+                    self._start_playlist_session(playlist_obj)
+                    return
         self._schedule_progress_flush(5000)
         mode = self._playback_panel.play(media)
-        if mode == "downloading":
-            # Nothing is streaming yet: the playback panel announces the VLC
-            # download and starts this item itself once VLC is ready.
+        if mode != "libvlc":
+            # "downloading" or "none": nothing is streaming. The playback panel
+            # explains both, and starts this item itself once VLC is ready.
             return
-        if mode == "libvlc":
-            player_desc = _("built-in LibVLC")
-        elif mode == "vlc":
-            player_desc = "VLC"
-        elif mode == "mpc":
-            player_desc = "MPC"
-        elif mode == "none":
-            player_desc = _("player (failed)")
-        else:
-            player_desc = _("player")
         self._set_status(
             _(
                 "Streaming {title} ({media_type}) via {player}",
                 title=media.title,
                 media_type=_type_label(media.media_type),
-                player=player_desc,
+                player=_("built-in LibVLC"),
             )
         )
 
@@ -1952,12 +1974,14 @@ class MainFrame(wx.Frame):
     def _handle_sign_out(self, _event: wx.CommandEvent) -> None:
         if not self._account:
             return
+        # First, while there is still a service to send the last position to.
+        self._playback_panel.stop()
         self._auth.sign_out()
         self._account = None
         self._service = None
+        self._last_positions.clear()
         self._nav_tree.clear()
         self._metadata_panel.update_content(None, None)
-        self._playback_panel.stop()
         self._cancel_queue_refresh_timer()
         self._reset_autoplay_state()
         # The collection window still lists items belonging to the account we just
@@ -1970,10 +1994,13 @@ class MainFrame(wx.Frame):
         self._refresh_player_menu()
 
     def _handle_refresh(self, _event: wx.CommandEvent) -> None:
-        if not self._service:
+        if self._service:
+            self._load_libraries_async(refresh=True)
+        elif self._auth.has_saved_token():
+            self._set_status(_("Connecting to Plex server…"))
+            self._initialise_account()
+        else:
             self._set_status(_("Sign in to refresh libraries."))
-            return
-        self._load_libraries_async()
 
     def _handle_search(self, _event: wx.CommandEvent) -> None:
         if not self._service:
@@ -2063,13 +2090,14 @@ class MainFrame(wx.Frame):
                 parent=self,
             )
             return
+        service = self._service
         self._show_busy(_("Loading available servers..."))
 
         def worker() -> None:
             try:
-                servers = self._service.refresh_servers()  # type: ignore[union-attr]
+                servers = service.refresh_servers()
             except Exception as exc:  # noqa: BLE001
-                wx.CallAfter(self._handle_server_change_error, exc)
+                wx.CallAfter(self._handle_server_change_error, service, exc)
                 return
             wx.CallAfter(self._prompt_server_selection, servers)
 
@@ -2085,13 +2113,14 @@ class MainFrame(wx.Frame):
     def _focus_navigation_on_item(self, item: PlexObject) -> None:
         if not self._service or self._closing:
             return
-        try:
-            server = self._service.ensure_server()  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001
-            print(f"[Navigation] Unable to reach the server to focus '{getattr(item, 'title', item)}': {exc}")
-            return
+        service = self._service
 
         def worker() -> None:
+            try:
+                server = service.ensure_server()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Navigation] Unable to reach the server to focus '{getattr(item, 'title', item)}': {exc}")
+                return
             resolved = self._resolve_item_for_navigation(server, item)
             if not resolved:
                 return
@@ -2357,10 +2386,12 @@ class MainFrame(wx.Frame):
         else:
             self._set_status(_("Tag browsing cancelled for '{name}'.", name=heading))
 
-    def _handle_server_change_error(self, exc: Exception) -> None:
+    def _handle_server_change_error(self, service: PlexService, exc: Exception) -> None:
         if self._closing:
             return
         self._clear_busy()
+        if service is not self._service:
+            return
         wx.MessageBox(
             _("Unable to retrieve Plex servers:\n{error}", error=exc),
             "Plexible",
@@ -2408,24 +2439,38 @@ class MainFrame(wx.Frame):
         if current_id and resource.clientIdentifier == current_id:
             self._set_status(_("Already connected to {name}.", name=label))
             return
-        self._pending_selection = post_selection
+        service = self._service
         self._show_busy(_("Connecting to {name}...", name=label))
 
         def worker() -> None:
             try:
-                server = self._service.connect_resource(resource)  # type: ignore[union-attr]
-                libraries = list(self._service.libraries())  # type: ignore[union-attr]
+                server = service.connect_resource(resource)
+                libraries = list(service.libraries())
             except Exception as exc:  # noqa: BLE001
-                wx.CallAfter(self._handle_server_change_error, exc)
+                wx.CallAfter(self._handle_server_change_error, service, exc)
                 return
-            wx.CallAfter(self._apply_server_change, server, libraries)
+            hit = post_selection
+            if hit:
+                try:
+                    hit = SearchHit(resource=hit.resource, server=server, item=server.fetchItem(hit.item.key))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Search] Unable to reload the selected result: {exc}")
+            wx.CallAfter(self._apply_server_change, service, server, libraries, hit)
 
         threading.Thread(target=worker, name="PlexServerConnectWorker", daemon=True).start()
 
-    def _apply_server_change(self, server: PlexServer, libraries: Iterable[PlexObject]) -> None:
+    def _apply_server_change(
+        self,
+        service: PlexService,
+        server: PlexServer,
+        libraries: Iterable[PlexObject],
+        post_selection: Optional[SearchHit] = None,
+    ) -> None:
         if self._closing:
             return
         self._clear_busy()
+        if service is not self._service:
+            return
         self._playback_panel.stop()
         self._nav_tree.clear()
         try:
@@ -2436,20 +2481,15 @@ class MainFrame(wx.Frame):
         self._cancel_queue_refresh_timer()
         self._reset_autoplay_state()
         self._last_queue_play_key = None
+        # The lists still hold the previous server's items.
+        self._queues_panel.show_placeholders(_("Loading..."), _("Loading..."))
         self._refresh_watch_queues()
         self._flush_pending_progress()
         self._set_status(_("Connected to {server}.", server=server.friendlyName))
         self._refresh_player_menu()
-        if self._pending_selection:
-            hit = self._pending_selection
-            self._pending_selection = None
+        if post_selection:
             try:
-                refreshed = server.fetchItem(hit.item.key)
-            except Exception:
-                refreshed = hit.item
-            try:
-                refreshed_hit = SearchHit(resource=hit.resource, server=server, item=refreshed)
-                self._open_search_hit(refreshed_hit)
+                self._open_search_hit(post_selection)
             except Exception as exc:  # noqa: BLE001
                 wx.MessageBox(
                     _("Unable to load the selected item after switching servers:\n{error}", error=exc),
@@ -2462,16 +2502,20 @@ class MainFrame(wx.Frame):
         signed_in = getattr(self, "_account", None) is not None
         self._signin_item.Enable(not signed_in)
         self._signout_item.Enable(signed_in)
-        self._refresh_item.Enable(signed_in)
+        self._refresh_item.Enable(signed_in or self._auth.has_saved_token())
         self._search_item.Enable(signed_in)
         self._change_server_item.Enable(signed_in)
         self._refresh_player_menu()
 
     def _handle_timeline_update(self, media: PlayableMedia, state: str, position: int, duration: int, sync: bool = False) -> None:
-        if not self._service:
+        # Signing out clears self._service while the update is still being sent.
+        service = self._service
+        if not service:
             return
         raw_rating_key = getattr(media.item, "ratingKey", None)
         rating_key = str(raw_rating_key) if raw_rating_key is not None else None
+        server_id = _server_id(media.item)
+        position_key = (server_id, rating_key or "")
         bounded_duration = max(0, duration)
         if not bounded_duration:
             try:
@@ -2482,20 +2526,20 @@ class MainFrame(wx.Frame):
         if bounded_duration and bounded_position > bounded_duration:
             bounded_position = bounded_duration
         if rating_key:
-            last_known = self._last_positions.get(rating_key, 0)
+            last_known = self._last_positions.get(position_key, 0)
             if bounded_position <= 0 and last_known > 0:
                 bounded_position = last_known
 
         if state == "stopped" and bounded_position <= 0 and rating_key:
-            pending_entry = self._config.get_pending_entry(rating_key)
+            pending_entry = self._config.get_pending_entry(server_id, rating_key)
             prior_known = max(
-                self._last_positions.get(rating_key, 0),
+                self._last_positions.get(position_key, 0),
                 pending_entry.get("position", 0),
             )
             if prior_known > 0:
                 bounded_position = prior_known
             else:
-                self._last_positions.pop(rating_key, None)
+                self._last_positions.pop(position_key, None)
                 return
 
         progress_ratio = 0.0
@@ -2505,9 +2549,12 @@ class MainFrame(wx.Frame):
             near_completion = progress_ratio >= 0.97
 
         if rating_key and near_completion:
-            next_key = self._prime_autoplay_candidate(media)
-            if state == "stopped" and next_key and not self._closing:
-                self._schedule_autoplay(rating_key)
+            if not self._closing:
+                if state == "stopped":
+                    # Taken as the end of the item. When it was the user pressing
+                    # Stop, _handle_user_stop() clears this right afterwards.
+                    self._autoplay_pending_source = rating_key
+                self._prime_autoplay_candidate(media)
         elif state == "stopped" and rating_key and self._autoplay_pending_source == rating_key:
             self._cancel_autoplay_timer()
             self._autoplay_pending_source = None
@@ -2532,12 +2579,12 @@ class MainFrame(wx.Frame):
                     f"[Timeline] push state={state} key={rating_key} pos={bounded_position} "
                     f"dur={bounded_duration} closing={self._closing} sync={sync}"
                 )
-                applied_state, local_offset = self._service.update_timeline(
+                applied_state, local_offset = service.update_timeline(
                     media,
                     state,
                     bounded_position,
                     bounded_duration,
-                )  # type: ignore[union-attr]
+                )
                 if (sync or self._closing) and rating_key is not None:
                     print(f"[Timeline] server viewOffset={local_offset} for key={rating_key}")
             except Exception as exc:  # noqa: BLE001
@@ -2545,10 +2592,13 @@ class MainFrame(wx.Frame):
             finally:
                 if rating_key:
                     if inline:
-                        self._ingest_progress(rating_key, bounded_position, bounded_duration, applied_state, local_offset)
+                        self._ingest_progress(
+                            server_id, rating_key, bounded_position, bounded_duration, applied_state, local_offset
+                        )
                     else:
                         wx.CallAfter(
                             self._ingest_progress,
+                            server_id,
                             rating_key,
                             bounded_position,
                             bounded_duration,
@@ -2579,9 +2629,9 @@ class MainFrame(wx.Frame):
         if self._closing:
             if rating_key:
                 if bounded_position > 0:
-                    self._last_positions[rating_key] = bounded_position
+                    self._last_positions[position_key] = bounded_position
                 elif state == "stopped":
-                    self._last_positions.pop(rating_key, None)
+                    self._last_positions.pop(position_key, None)
             return
         if state == "playing":
             if rating_key and rating_key != self._last_queue_play_key:
@@ -2594,51 +2644,75 @@ class MainFrame(wx.Frame):
             self._schedule_progress_flush(5000)
         if rating_key:
             if bounded_position > 0:
-                self._last_positions[rating_key] = bounded_position
+                self._last_positions[position_key] = bounded_position
             elif state == "stopped":
-                self._last_positions.pop(rating_key, None)
+                self._last_positions.pop(position_key, None)
 
-    def _prime_autoplay_candidate(self, media: PlayableMedia) -> Optional[str]:
-        if not self._service:
-            return None
+    def _prime_autoplay_candidate(self, media: PlayableMedia) -> None:
+        """Find out, in the background, what plays after ``media``."""
+        service = self._service
         raw_key = getattr(media.item, "ratingKey", None)
-        if raw_key is None:
-            return None
+        if not service or raw_key is None:
+            return
         source_key = str(raw_key)
-        existing = self._autoplay_sources.get(source_key)
-        if source_key in self._radio_sessions:
-            # Already primed: re-priming re-runs the queue lookup on every timeline
-            # tick near the end of a track and orphans the previous candidate in
-            # _autoplay_candidates / _radio_pending_sessions.
-            if existing and existing in self._autoplay_candidates:
-                return existing
-            next_key = self._prime_radio_autoplay(media, source_key)
-            if next_key:
-                self._autoplay_flagged.add(source_key)
-                return next_key
-        if existing and existing in self._autoplay_candidates:
-            return existing
-        if source_key in self._autoplay_flagged and not existing:
-            return None
-        try:
-            next_media = self._service.next_in_series(media.item)  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001
-            print(f"[Autoplay] Unable to evaluate next episode for {source_key}: {exc}")
-            self._autoplay_flagged.add(source_key)
-            return existing
+        if self._autoplay_sources.get(source_key) in self._autoplay_candidates:
+            self._schedule_autoplay_if_ended(source_key)
+            return
+        if source_key in self._autoplay_flagged:
+            # Being looked up right now, or nothing follows.
+            return
         self._autoplay_flagged.add(source_key)
-        if not next_media:
-            return existing
-        next_key_raw = getattr(next_media.item, "ratingKey", None)
+        session = self._radio_sessions.get(source_key)
+
+        def worker() -> None:
+            next_media: Optional[PlayableMedia] = None
+            next_index: Optional[int] = None
+            if session:
+                try:
+                    next_media, next_index = _next_radio_track(service, session) or (None, None)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Radio] Unable to fetch next radio track: {exc}")
+            if next_media is None:
+                try:
+                    next_media = service.next_in_series(media.item)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[Autoplay] Unable to evaluate next episode for {source_key}: {exc}")
+            wx.CallAfter(self._apply_autoplay_candidate, service, source_key, session, next_media, next_index)
+
+        threading.Thread(target=worker, name="PlexAutoplayLookup", daemon=True).start()
+
+    def _apply_autoplay_candidate(
+        self,
+        service: PlexService,
+        source_key: str,
+        session: Optional[RadioSession],
+        next_media: Optional[PlayableMedia],
+        next_index: Optional[int],
+    ) -> None:
+        if self._closing or service is not self._service:
+            return
+        if session and next_index is None:
+            # The queue has come to its end.
+            self._clear_radio_session_for_key(source_key)
+        next_key_raw = getattr(next_media.item, "ratingKey", None) if next_media else None
         if next_key_raw is None:
-            return existing
+            return
         next_key = str(next_key_raw)
+        if session and next_index is not None:
+            self._radio_pending_sessions[next_key] = (session, next_index)
         self._autoplay_sources[source_key] = next_key
         self._autoplay_candidates[next_key] = next_media
-        self._config.remove_pending_progress(next_key)
-        self._last_positions.pop(next_key, None)
-        print(f"[Autoplay] Prepared next episode {next_key} from source {source_key}")
-        return next_key
+        server_id = _server_id(next_media.item)
+        self._config.remove_pending_progress(server_id, next_key)
+        self._last_positions.pop((server_id, next_key), None)
+        print(f"[Autoplay] Prepared next item {next_key} from source {source_key}")
+        self._schedule_autoplay_if_ended(source_key)
+
+    def _handle_user_stop(self) -> None:
+        """Nothing already on its way to the player may start any more."""
+        self._play_request_token += 1
+        self._cancel_autoplay_timer()
+        self._autoplay_pending_source = None
 
     def _cancel_autoplay_timer(self) -> None:
         if self._autoplay_timer:
@@ -2648,14 +2722,9 @@ class MainFrame(wx.Frame):
                 pass
         self._autoplay_timer = None
 
-    def _schedule_autoplay(self, source_key: str) -> None:
-        if not source_key:
-            return
-        if self._autoplay_pending_source == source_key and self._autoplay_timer:
-            return
-        self._cancel_autoplay_timer()
-        self._autoplay_pending_source = source_key
-        self._autoplay_timer = wx.CallLater(900, self._autoplay_next, source_key)
+    def _schedule_autoplay_if_ended(self, source_key: str) -> None:
+        if self._autoplay_pending_source == source_key and not self._autoplay_timer:
+            self._autoplay_timer = wx.CallLater(900, self._autoplay_next, source_key)
 
     def _autoplay_next(self, source_key: str) -> None:
         self._autoplay_timer = None
@@ -2672,16 +2741,7 @@ class MainFrame(wx.Frame):
         if pending_entry:
             pending_session, pending_index = pending_entry
         if not media:
-            try:
-                item = self._service.fetch_item(next_key)  # type: ignore[arg-type]
-            except Exception as exc:  # noqa: BLE001
-                print(f"[Autoplay] Unable to fetch next episode {next_key}: {exc}")
-                self._remove_autoplay_candidate(source_key=source_key_str, clear_flag=True)
-                return
-            media = self._service.to_playable(item)
-            if not media:
-                self._remove_autoplay_candidate(source_key=source_key_str, clear_flag=True)
-                return
+            return
         state = self._playback_panel.get_state() if hasattr(self, "_playback_panel") else {}
         if state.get("has_media", False):
             print("[Autoplay] Player busy, skipping automatic play.")
@@ -2728,6 +2788,7 @@ class MainFrame(wx.Frame):
             self._clear_radio_session_for_key(src_key)
 
     def _reset_autoplay_state(self) -> None:
+        self._play_request_token += 1
         self._cancel_autoplay_timer()
         self._autoplay_sources.clear()
         self._autoplay_candidates.clear()
@@ -2751,32 +2812,36 @@ class MainFrame(wx.Frame):
             self._autoplay_flagged.discard(rating_key)
             self._last_queue_play_key = rating_key
             resume = int(getattr(media, "resume_offset", 0) or getattr(media.item, "viewOffset", 0) or 0)
+            server_id = _server_id(media.item)
             if resume > 0:
-                self._last_positions[rating_key] = resume
+                self._last_positions[server_id, rating_key] = resume
                 self._config.upsert_pending_progress(
+                    server_id,
                     rating_key,
                     resume,
                     int(getattr(media.item, "duration", 0) or 0),
                     "playing",
                 )
             else:
-                self._last_positions.pop(rating_key, None)
+                self._last_positions.pop((server_id, rating_key), None)
         wx.CallAfter(self._schedule_queue_refresh, 3000)
         self._schedule_progress_flush(5000)
 
-    def _first_playable_descendant(self, plex_object: PlexObject, depth: int = 0, max_depth: int = 3) -> Optional[PlayableMedia]:
+    def _first_playable_descendant(
+        self, service: PlexService, plex_object: PlexObject, depth: int = 0, max_depth: int = 3
+    ) -> Optional[PlayableMedia]:
         if depth >= max_depth:
             return None
         try:
-            children = list(self._service.list_children(plex_object)) if self._service else []
+            children = list(service.list_children(plex_object))
         except Exception:
             children = []
         for child in children:
-            playable = self._service.to_playable(child) if self._service else None
+            playable = service.to_playable(child)
             if playable:
                 return playable
         for child in children:
-            descendant = self._first_playable_descendant(child, depth + 1, max_depth)
+            descendant = self._first_playable_descendant(service, child, depth + 1, max_depth)
             if descendant:
                 return descendant
         return None
@@ -2966,20 +3031,28 @@ class MainFrame(wx.Frame):
             pass  # Buttons keep their semantic colours (play/pause/stop)
         elif isinstance(win, wx.ListBox):
             win.SetBackgroundColour(list_bg)
-            if fg.IsOk():
-                win.SetForegroundColour(fg)
+            cls._apply_text_colour(win, fg, dark)
         elif isinstance(win, wx.TreeCtrl):
             win.SetBackgroundColour(tree_bg)
-            if fg.IsOk():
-                win.SetForegroundColour(fg)
+            cls._apply_text_colour(win, fg, dark)
         elif isinstance(win, (wx.TextCtrl, wx.StaticText)):
-            if fg.IsOk():
-                win.SetForegroundColour(fg)
+            cls._apply_text_colour(win, fg, dark)
         elif isinstance(win, (wx.Panel, wx.SplitterWindow, wx.Frame)):
             win.SetBackgroundColour(bg)
         # Recurse into children
         for child in win.GetChildren():
             cls._apply_theme_recurse(child, bg, fg, list_bg, tree_bg, dark)
+
+    @staticmethod
+    def _apply_text_colour(win: wx.Window, fg: wx.Colour, dark: bool) -> None:
+        # Some labels have a colour of their own, which must come back afterwards.
+        if dark:
+            if not hasattr(win, "_light_text_colour"):
+                win._light_text_colour = win.GetForegroundColour() if win.UseForegroundColour() else wx.NullColour
+            win.SetForegroundColour(fg)
+        elif hasattr(win, "_light_text_colour"):
+            win.SetForegroundColour(win._light_text_colour)
+            del win._light_text_colour
 
     # ------------------------------------------------------------------ Status
 
@@ -3049,6 +3122,7 @@ class MainFrame(wx.Frame):
         self._clear_busy()
         self._cancel_queue_refresh_timer()
         self._cancel_autoplay_timer()
+        self._cancel_account_retry_timer()
         self._cancel_progress_flush_timer()
         self._flush_pending_progress_sync()
         for thread in list(self._timeline_threads):
@@ -3083,23 +3157,23 @@ class MainFrame(wx.Frame):
         self._timeline_threads = alive_threads
 
     def _merge_pending_progress(self, continue_items: List[PlayableMedia]) -> List[PlayableMedia]:
-        overrides: Dict[str, tuple[int, Optional[int]]] = {}
-        pending = self._config.get_pending_progress()
-        for rating_key, payload in pending.items():
+        service = self._service
+        server = service.server if service else None
+        if not server:
+            return continue_items
+        server_id = str(server.machineIdentifier)
+        overrides: Dict[str, int] = {}
+        for rating_key, payload in self._config.get_pending_progress(server_id).items():
             try:
                 position = int(payload.get("position", 0))
-                duration = int(payload.get("duration", 0))
             except Exception:
                 continue
             if position > 0:
-                overrides[rating_key] = (position, duration if duration > 0 else None)
-        for rating_key, position in self._last_positions.items():
-            if position <= 0:
-                continue
-            existing = overrides.get(rating_key)
-            if existing is None or position > existing[0]:
-                overrides[rating_key] = (position, existing[1] if existing else None)
-        if not overrides or not self._service:
+                overrides[rating_key] = position
+        for (owner, rating_key), position in list(self._last_positions.items()):
+            if owner == server_id and position > overrides.get(rating_key, 0):
+                overrides[rating_key] = position
+        if not overrides:
             return continue_items
 
         merged = list(continue_items)
@@ -3108,30 +3182,21 @@ class MainFrame(wx.Frame):
             key = str(getattr(media.item, "ratingKey", ""))
             if key:
                 seen[key] = index
-                override = overrides.get(key)
-                if override and override[0] > 0:
-                    media.resume_offset = override[0]
-                    try:
-                        setattr(media.item, "viewOffset", override[0])
-                    except Exception:
-                        pass
-                    overrides.pop(key, None)
+                override = overrides.pop(key, 0)
+                if override > 0:
+                    media.resume_offset = override
+                    media.item.viewOffset = override
 
-        for rating_key, (position, duration) in list(overrides.items()):
-            if position <= 0:
-                continue
+        for rating_key, position in overrides.items():
             try:
-                item = self._service.fetch_item(rating_key)  # type: ignore[arg-type]
+                item = service.fetch_item(rating_key, server=server)
             except Exception:
                 continue
-            playable = self._service.to_playable(item)
+            playable = service.to_playable(item)
             if not playable:
                 continue
             playable.resume_offset = position
-            try:
-                setattr(playable.item, "viewOffset", position)
-            except Exception:
-                pass
+            playable.item.viewOffset = position
             key = str(getattr(playable.item, "ratingKey", ""))
             if key in seen:
                 merged[seen[key]] = playable
@@ -3149,6 +3214,7 @@ class MainFrame(wx.Frame):
 
     def _ingest_progress(
         self,
+        server_id: str,
         rating_key: Optional[str],
         position: int,
         duration: int,
@@ -3158,26 +3224,27 @@ class MainFrame(wx.Frame):
         if not rating_key or duration <= 0:
             return
         rating_key = str(rating_key)
-        existing = self._config.get_pending_entry(rating_key)
+        position_key = (server_id, rating_key)
+        existing = self._config.get_pending_entry(server_id, rating_key)
         server_position = server_offset if server_offset and server_offset > 0 else None
         effective = max(0, position, server_position or 0)
-        prior = max(self._last_positions.get(rating_key, 0), existing.get("position", 0))
+        prior = max(self._last_positions.get(position_key, 0), existing.get("position", 0))
         if prior and effective + 2000 < prior:
             return
         if effective <= 0:
             if state == "stopped":
-                self._config.remove_pending_progress(rating_key, expected=existing)
-                self._last_positions.pop(rating_key, None)
+                self._config.remove_pending_progress(server_id, rating_key, expected=existing)
+                self._last_positions.pop(position_key, None)
             return
         if effective >= int(duration * 0.97):
-            self._config.remove_pending_progress(rating_key, expected=existing)
-            self._last_positions.pop(rating_key, None)
+            self._config.remove_pending_progress(server_id, rating_key, expected=existing)
+            self._last_positions.pop(position_key, None)
             if not self._closing:
                 wx.CallAfter(self._schedule_queue_refresh, 600)
             return
         if server_position is not None and server_position >= max(0, effective - 2000):
-            self._config.remove_pending_progress(rating_key, expected=existing)
-            self._last_positions[rating_key] = server_position
+            self._config.remove_pending_progress(server_id, rating_key, expected=existing)
+            self._last_positions[position_key] = server_position
             return
         if prior and effective < 1000:
             return
@@ -3185,8 +3252,8 @@ class MainFrame(wx.Frame):
             return
         if existing and abs(existing.get("position", 0) - effective) < 750:
             return
-        self._config.upsert_pending_progress(rating_key, effective, duration, state)
-        self._last_positions[rating_key] = effective
+        self._config.upsert_pending_progress(server_id, rating_key, effective, duration, state)
+        self._last_positions[position_key] = effective
         print(f"[Progress] cached {rating_key} pos={effective} dur={duration} state={state} server={server_offset}")
         if not self._closing:
             wx.CallAfter(self._schedule_queue_refresh, 750)
@@ -3194,11 +3261,11 @@ class MainFrame(wx.Frame):
             self._schedule_progress_flush(5000)
 
     def _flush_pending_progress(self) -> None:
-        if not self._service:
+        server = self._service.server if self._service else None
+        if not server or self._progress_flush_active:
             return
-        if self._progress_flush_active:
-            return
-        pending = self._config.get_pending_progress()
+        server_id = str(server.machineIdentifier)
+        pending = self._config.get_pending_progress(server_id)
         if not pending:
             self._cancel_progress_flush_timer()
             return
@@ -3211,10 +3278,10 @@ class MainFrame(wx.Frame):
 
         def worker() -> None:
             try:
-                changed = self._process_pending_progress(work_items)
+                changed = self._process_pending_progress(server, work_items)
                 if changed:
                     wx.CallAfter(self._schedule_queue_refresh, 2000)
-                if not self._config.get_pending_progress():
+                if not self._config.get_pending_progress(server_id):
                     wx.CallAfter(self._cancel_progress_flush_timer)
             finally:
                 # Never leave the flag set; _flush_pending_progress_sync would
@@ -3233,24 +3300,28 @@ class MainFrame(wx.Frame):
         if self._progress_flush_active:
             # Leave the in-flight snapshot on disk instead of racing another flush.
             return
-        if not self._service:
+        server = self._service.server if self._service else None
+        if not server:
             return
-        pending = self._config.get_pending_progress()
+        server_id = str(server.machineIdentifier)
+        pending = self._config.get_pending_progress(server_id)
         if not pending:
             return
         work_items = list(pending.items())
         self._progress_flush_active = True
         try:
-            changed = self._process_pending_progress(work_items)
+            changed = self._process_pending_progress(server, work_items)
         finally:
             self._progress_flush_active = False
         if changed:
             self._schedule_queue_refresh(2000)
-        if not self._config.get_pending_progress():
+        if not self._config.get_pending_progress(server_id):
             self._cancel_progress_flush_timer()
 
-    def _process_pending_progress(self, items: list[tuple[str, dict[str, int]]]) -> bool:
+    def _process_pending_progress(self, server: PlexServer, items: list[tuple[str, dict[str, Any]]]) -> bool:
+        """Send saved positions to ``server``, the one they were recorded on."""
         changed = False
+        server_id = str(server.machineIdentifier)
         for rating_key, payload in items:
             try:
                 position = int(payload.get("position", 0))
@@ -3260,7 +3331,7 @@ class MainFrame(wx.Frame):
                 continue
             print(f"[Progress] flushing {rating_key} pos={position} dur={duration} state={state}")
             if position <= 0 or duration <= 0:
-                self._config.remove_pending_progress(rating_key, expected=payload)
+                self._config.remove_pending_progress(server_id, rating_key, expected=payload)
                 continue
             try:
                 applied_state, server_offset = self._service.update_progress_by_key(  # type: ignore[arg-type]
@@ -3268,12 +3339,13 @@ class MainFrame(wx.Frame):
                     position,
                     duration,
                     state,
+                    server=server,
                 )
                 print(f"[Progress] server accepted {rating_key} new state={applied_state} offset={server_offset}")
                 if server_offset > 0 and abs(server_offset - position) <= 2000 and self._config.remove_pending_progress(
-                    rating_key, expected=payload
+                    server_id, rating_key, expected=payload
                 ):
-                    self._last_positions[str(rating_key)] = server_offset
+                    self._last_positions[server_id, str(rating_key)] = server_offset
                     changed = True
             except Exception as exc:  # noqa: BLE001
                 print(f"[Timeline] Unable to flush cached progress for {rating_key}: {exc}")

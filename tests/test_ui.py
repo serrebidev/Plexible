@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from unittest.mock import MagicMock, patch
-import sys
+from unittest.mock import MagicMock
 from types import SimpleNamespace
 
 
@@ -59,11 +58,12 @@ class TestMainFrame:
 
         monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
         config = ConfigStore()
-        config.upsert_pending_progress("1", 20000, 60000, "paused")
+        config.upsert_pending_progress("A", "1", 20000, 60000, "paused")
+        server = SimpleNamespace(machineIdentifier="A")
         panel = SimpleNamespace(_config=config, _last_positions={},
-                                _service=SimpleNamespace(update_progress_by_key=lambda *args: ("paused", server_offset)))
-        changed = MainFrame._process_pending_progress(panel, list(config.get_pending_progress().items()))
-        assert config.get_pending_entry("1")["position"] == 20000
+                                _service=SimpleNamespace(update_progress_by_key=lambda *args, server: ("paused", server_offset)))
+        changed = MainFrame._process_pending_progress(panel, server, list(config.get_pending_progress("A").items()))
+        assert config.get_pending_entry("A", "1")["position"] == 20000
         assert changed is False
 
     def test_flush_does_not_delete_a_newer_pending_snapshot(self, tmp_path, monkeypatch):
@@ -72,16 +72,17 @@ class TestMainFrame:
 
         monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
         config = ConfigStore()
-        config.upsert_pending_progress("1", 20000, 60000, "paused")
+        config.upsert_pending_progress("A", "1", 20000, 60000, "paused")
 
-        def update(*args):
-            config.upsert_pending_progress("1", 30000, 60000, "paused")
+        def update(*args, server):
+            config.upsert_pending_progress("A", "1", 30000, 60000, "paused")
             return "paused", 20000
 
+        server = SimpleNamespace(machineIdentifier="A")
         panel = SimpleNamespace(_config=config, _last_positions={},
                                 _service=SimpleNamespace(update_progress_by_key=update))
-        MainFrame._process_pending_progress(panel, list(config.get_pending_progress().items()))
-        assert config.get_pending_entry("1")["position"] == 30000
+        MainFrame._process_pending_progress(panel, server, list(config.get_pending_progress("A").items()))
+        assert config.get_pending_entry("A", "1")["position"] == 30000
 
     def test_shutdown_does_not_start_overlapping_flush(self, monkeypatch):
         from plex_client.ui import main_frame
@@ -100,11 +101,11 @@ class TestMainFrame:
 
         monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
         config = ConfigStore()
-        config.upsert_pending_progress("1", 30000, 60000, "paused")
-        panel = SimpleNamespace(_config=config, _last_positions={"1": 30000}, _closing=True)
-        MainFrame._ingest_progress(panel, "1", 20000, 60000, "paused", 20000)
-        assert config.get_pending_entry("1")["position"] == 30000
-        assert panel._last_positions["1"] == 30000
+        config.upsert_pending_progress("A", "1", 30000, 60000, "paused")
+        panel = SimpleNamespace(_config=config, _last_positions={("A", "1"): 30000}, _closing=True)
+        MainFrame._ingest_progress(panel, "A", "1", 20000, 60000, "paused", 20000)
+        assert config.get_pending_entry("A", "1")["position"] == 30000
+        assert panel._last_positions["A", "1"] == 30000
 
 
 @pytest.mark.skipif(not wx_available, reason="wxPython not available")

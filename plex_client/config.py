@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -18,6 +19,8 @@ class ConfigStore:
         self._config_path = self._config_dir / self.CONFIG_FILENAME
         self._data: Dict[str, Any] = {}
         self._loaded = False
+        # Set when an existing file could not be read: saving would replace it with defaults.
+        self._save_blocked = False
         # The store is written from background threads (auth, playback progress,
         # server connect) as well as the UI thread, so serialise the dict and the
         # shared temp file used by _save_to_disk.
@@ -31,25 +34,50 @@ class ConfigStore:
             directory = Path(override).resolve()
             directory.mkdir(parents=True, exist_ok=True)
             return directory
-        candidates = list(self._iter_candidate_dirs())
-        for candidate in candidates:
-            config_path = candidate / self.CONFIG_FILENAME
-            if config_path.exists():
-                return candidate
-        for candidate in candidates:
+        app_dirs = list(self._iter_candidate_dirs())
+        writable = [folder for folder in app_dirs if self._is_writable(folder)]
+        user_dir = self._user_dir()
+        for folder in [*writable, user_dir]:
+            if (folder / self.CONFIG_FILENAME).exists():
+                return folder
+        if writable:
+            return writable[0]
+        # An installed copy under Program Files or /opt sits in a folder the user
+        # cannot write to, so settings then live in the user's own folder.
+        if not self._is_writable(user_dir):
+            return Path.cwd()
+        for folder in app_dirs:
+            # Settings from a run that could write there, for example as administrator.
             try:
-                candidate.mkdir(parents=True, exist_ok=True)
-                return candidate
+                existing = (folder / self.CONFIG_FILENAME).read_bytes()
+                (user_dir / self.CONFIG_FILENAME).write_bytes(existing)
+                break
             except OSError:
                 continue
-        fallback = Path.cwd()
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+        return user_dir
+
+    @staticmethod
+    def _user_dir() -> Path:
+        home = Path.home()
+        if sys.platform == "win32":
+            return Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming") / "Plexible"
+        if sys.platform == "darwin":
+            return home / "Library" / "Application Support" / "Plexible"
+        return Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "Plexible"
+
+    @staticmethod
+    def _is_writable(folder: Path) -> bool:
+        """Try it: mkdir() succeeds on an existing folder that cannot be written to."""
+        probe = folder / f".plexible-{uuid.uuid4().hex}"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe.touch()
+            probe.unlink()
+        except OSError:
+            return False
+        return True
 
     def _iter_candidate_dirs(self) -> Iterable[Path]:
-        override = os.environ.get("PLEXIBLE_CONFIG_DIR")
-        if override:
-            yield Path(override).resolve()
         script_path = self._script_directory()
         if script_path:
             yield script_path
@@ -117,28 +145,58 @@ class ConfigStore:
         }
 
     def _load_from_disk(self) -> Dict[str, Any]:
-        if not self._config_path.exists():
+        text = self._read_config_file()
+        if text is None:
             return self._default_config()
         try:
-            with self._config_path.open("r", encoding="utf-8") as fp:
-                data = json.load(fp)
-        except (json.JSONDecodeError, OSError, UnicodeError):
-            data = self._default_config()
+            data = json.loads(text)
+        except (json.JSONDecodeError, UnicodeError):
+            data = None
         if not isinstance(data, dict):
-            # A hand-edited or truncated file can hold valid JSON that is not an
-            # object (e.g. "null"); treat it as missing rather than crashing.
-            data = self._default_config()
+            # Damaged, or valid JSON that is not an object (e.g. "null"). The next
+            # save replaces the file, so keep the damaged one next to it.
+            try:
+                self._config_path.replace(self._config_path.with_name(self.CONFIG_FILENAME + ".bad"))
+            except OSError:
+                self._save_blocked = True
+            return self._default_config()
         if "client_id" not in data or not data["client_id"]:
             data["client_id"] = uuid.uuid4().hex
         return data
 
+    def _read_config_file(self) -> Optional[str]:
+        """Contents of config.json, or None when there is none or it stays unreadable."""
+        for attempt in range(5):
+            try:
+                return self._config_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
+            except UnicodeError:
+                return ""
+            except OSError as exc:
+                # A virus scanner or a sync tool can hold the file for a moment.
+                error = exc
+                time.sleep(0.1 * (attempt + 1))
+        print(f"[Config] Unable to read {self._config_path}: {error}. Changes will not be saved in this session.")
+        self._save_blocked = True
+        return None
+
     def _save_to_disk(self) -> None:
         with self._lock:
-            self._config_dir.mkdir(parents=True, exist_ok=True)
+            if self._save_blocked:
+                return
             tmp_path = self._config_path.with_suffix(".tmp")
-            with tmp_path.open("w", encoding="utf-8") as fp:
-                json.dump(self.data, fp, indent=2)
-            tmp_path.replace(self._config_path)
+            for attempt in range(5):
+                try:
+                    self._config_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+                    tmp_path.replace(self._config_path)
+                    return
+                except OSError as exc:
+                    error = exc
+                    time.sleep(0.05 * (attempt + 1))
+            # The value stays in memory and the next save writes it.
+            print(f"[Config] Unable to save {self._config_path}: {error}")
 
     def get_client_id(self) -> str:
         client_id = self.get("client_id")
@@ -189,16 +247,6 @@ class ConfigStore:
                     result.append(trimmed)
         return result
 
-    def set_preferred_servers(self, identifiers: Iterable[str]) -> None:
-        cleaned: list[str] = []
-        for identifier in identifiers:
-            if not isinstance(identifier, str):
-                continue
-            trimmed = identifier.strip()
-            if trimmed and trimmed not in cleaned:
-                cleaned.append(trimmed)
-        self.set("preferred_servers", cleaned)
-
     def promote_preferred_server(self, primary: Optional[str], alias: Optional[str] = None) -> None:
         # Read-modify-write: hold the lock so a concurrent update is not lost.
         with self._lock:
@@ -227,11 +275,24 @@ class ConfigStore:
         else:
             self.clear("vlc_path")
 
-    def get_pending_progress(self) -> Dict[str, Dict[str, int]]:
+    def _pending_by_server(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Positions the server has not confirmed yet: {server id: {rating key: entry}}.
+
+        Rating keys repeat between servers, so an entry is only valid on its own.
+        Versions up to 1.42.0 stored entries without a server; the inner check
+        drops those, because nothing tells where they belong.
+        """
         stored = self.get("pending_progress", {})
-        if isinstance(stored, dict):
-            return {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)}
-        return {}
+        if not isinstance(stored, dict):
+            return {}
+        return {
+            str(server): {str(key): dict(entry) for key, entry in entries.items() if isinstance(entry, dict)}
+            for server, entries in stored.items()
+            if isinstance(entries, dict)
+        }
+
+    def get_pending_progress(self, server_id: str) -> Dict[str, Dict[str, Any]]:
+        return self._pending_by_server().get(server_id, {})
 
     def get_auto_check_updates(self) -> bool:
         stored = self.get("auto_check_updates", True)
@@ -271,30 +332,31 @@ class ConfigStore:
         if isinstance(language, str) and language.strip():
             self.set("language", language.strip().lower())
 
-    def get_pending_entry(self, rating_key: str) -> Dict[str, int]:
-        progress = self.get_pending_progress()
-        return progress.get(str(rating_key), {})
+    def get_pending_entry(self, server_id: str, rating_key: str) -> Dict[str, Any]:
+        return self.get_pending_progress(server_id).get(str(rating_key), {})
 
-    def upsert_pending_progress(self, rating_key: str, position: int, duration: int, state: str = "playing") -> None:
+    def upsert_pending_progress(
+        self, server_id: str, rating_key: str, position: int, duration: int, state: str = "playing"
+    ) -> None:
         # Read-modify-write: hold the lock so a concurrent update is not lost.
         with self._lock:
-            progress = self.get_pending_progress()
-            progress[str(rating_key)] = {
+            progress = self._pending_by_server()
+            progress.setdefault(server_id, {})[str(rating_key)] = {
                 "position": int(max(0, position)),
                 "duration": int(max(0, duration)),
                 "state": state,
             }
             self.set("pending_progress", progress)
 
-    def remove_pending_progress(self, rating_key: str, *, expected: Optional[Dict[str, Any]] = None) -> bool:
+    def remove_pending_progress(
+        self, server_id: str, rating_key: str, *, expected: Optional[Dict[str, Any]] = None
+    ) -> bool:
         with self._lock:
-            progress = self.get_pending_progress()
+            progress = self._pending_by_server()
+            entries = progress.get(server_id, {})
             key = str(rating_key)
-            if key in progress and (expected is None or progress[key] == expected):
-                del progress[key]
+            if key in entries and (expected is None or entries[key] == expected):
+                del entries[key]
                 self.set("pending_progress", progress)
                 return True
             return False
-
-    def clear_pending_progress(self) -> None:
-        self.set("pending_progress", {})

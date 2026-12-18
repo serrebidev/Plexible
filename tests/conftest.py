@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from unittest.mock import MagicMock, Mock, patch
-from typing import Any, List, Optional
+from unittest.mock import MagicMock, patch
 
 # Mock plexapi classes
 @pytest.fixture

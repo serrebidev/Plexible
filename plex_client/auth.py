@@ -65,15 +65,24 @@ class AuthManager:
     def account(self) -> Optional[MyPlexAccount]:
         return self._account
 
+    def has_saved_token(self) -> bool:
+        return bool(self._config.get_auth_token())
+
     def load_saved_account(self) -> Optional[MyPlexAccount]:
+        """Sign in with the saved token.
+
+        Raises AuthError when Plex rejects the token. Any other exception means
+        Plex could not be reached: the token is kept, so try again later.
+        """
         token = self._config.get_auth_token()
         if not token:
             return None
         try:
             self._account = MyPlexAccount(token=token)
         except Unauthorized as exc:
-            # Token is not valid anymore.
-            self._config.set_auth_token(None)
+            # Not valid anymore. Leave a token saved by a sign-in made meanwhile alone.
+            if self._config.get_auth_token() == token:
+                self._config.set_auth_token(None)
             raise AuthError(_("Saved Plex token is no longer valid.")) from exc
         return self._account
 

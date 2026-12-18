@@ -65,10 +65,6 @@ class NamedAccessible(wx.Accessible if _HAS_MSAA else object):
         self._name = name
         self._role = self._ROLE_MAP.get(role, wx.ROLE_SYSTEM_LIST)
 
-    def set_name(self, name: str) -> None:
-        """Update the announced name in place (the wxAccessible stays attached)."""
-        self._name = name
-
     def GetName(self, childId: int) -> tuple[int, str]:
         if childId == 0:
             return wx.ACC_OK, self._name
@@ -212,6 +208,7 @@ class MetadataPanel(TransparentContainer):
         self.SetSizer(layout)
 
         self._current_media: Optional[PlayableMedia] = None
+        self._has_content: bool = False
         self._status_text: str = ""
         self._radio_visible: bool = False
         self._radio_loading: bool = False
@@ -231,6 +228,7 @@ class MetadataPanel(TransparentContainer):
         self._queue_focus_handler = handler
 
     def update_content(self, obj: Optional[PlexObject], playable: Optional[PlayableMedia]) -> None:
+        self._has_content = obj is not None
         if obj is None:
             self._title.SetLabel(_("Select an item to see details."))
             self._type_label.SetLabel("")
@@ -254,6 +252,9 @@ class MetadataPanel(TransparentContainer):
             self._play_button.Enable()
         else:
             self._play_button.Disable()
+
+    def is_empty(self) -> bool:
+        return not self._has_content
 
     def set_status_message(self, message: str) -> None:
         self._status_text = message or ""
@@ -412,10 +413,23 @@ class QueuesPanel(TransparentContainer):
         self._on_select(None)
         self.Layout()
 
-    def update_lists(self, continue_items: List[PlayableMedia], up_next_items: List[PlayableMedia]) -> None:
+    def show_message_if_empty(self, message: str) -> None:
+        """For background refreshes: lists already on screen stay until new ones arrive."""
+        if not self._continue_items and not self._upnext_items:
+            self._set_placeholder(self._continue_list, self._continue_placeholder, message)
+            self._set_placeholder(self._upnext_list, self._upnext_placeholder, message)
+            self.Layout()
+
+    def update_lists(
+        self, continue_items: List[PlayableMedia], up_next_items: List[PlayableMedia]
+    ) -> Optional[PlayableMedia]:
+        """Show new queues and keep the selection.
+
+        This runs in the background while the user may be elsewhere, so it does
+        not report a selection. It returns the item it selected by itself, if any.
+        """
         self._continue_items = list(continue_items)
         self._upnext_items = list(up_next_items)
-        selection_restored = False
 
         if self._continue_items:
             self._populate_list(
@@ -453,29 +467,20 @@ class QueuesPanel(TransparentContainer):
                 _("No upcoming episodes right now."),
             )
 
-        restored = self._restore_last_selection()
-        if restored is not None:
-            selection_restored = True
-        if not selection_restored:
+        default: Optional[PlayableMedia] = None
+        if self._restore_last_selection() is None:
             # No previous selection to restore — default to first available item
             # so the user can press Enter immediately without arrowing first.
-            if self._continue_items and self._continue_list.GetSelection() == wx.NOT_FOUND:
-                self._select_list_index(self._continue_list, 0)
-                self._on_select(self._continue_items[0])
+            if self._continue_items:
                 self._last_focus_list = "continue"
                 self._continue_last_index = 0
-                self._continue_last_key = self._continue_items[0].key
-                selection_restored = True
-            elif self._upnext_items and self._upnext_list.GetSelection() == wx.NOT_FOUND:
-                self._select_list_index(self._upnext_list, 0)
-                self._on_select(self._upnext_items[0])
+                default = self._restore_continue_selection()
+            elif self._upnext_items:
                 self._last_focus_list = "upnext"
                 self._upnext_last_index = 0
-                self._upnext_last_key = self._upnext_items[0].key
-                selection_restored = True
-            else:
-                self._on_select(None)
+                default = self._restore_upnext_selection()
         self.Layout()
+        return default
 
     def _create_list(self, parent: Optional[wx.Window] = None) -> wx.ListBox:
         list_box = wx.ListBox(parent or self, style=wx.LB_SINGLE | wx.BORDER_THEME)
@@ -503,7 +508,6 @@ class QueuesPanel(TransparentContainer):
         self._suppress_events = True
         try:
             list_box.Freeze()
-            list_box.Clear()
             labels = []
             for media in items:
                 title = self._format_title(media)
@@ -513,7 +517,8 @@ class QueuesPanel(TransparentContainer):
                 else:
                     label = title
                 labels.append(label)
-            list_box.Set(labels)
+            if list_box.GetStrings() != labels:
+                list_box.Set(labels)
             self._clear_selection(list_box)
         finally:
             list_box.Thaw()
@@ -631,8 +636,7 @@ class QueuesPanel(TransparentContainer):
 
     def _on_list_key(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_F5:
-            if self._on_refresh:
-                self._on_refresh()
+            self._on_refresh()
             return
         if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             focus = wx.Window.FindFocus()
@@ -666,7 +670,6 @@ class QueuesPanel(TransparentContainer):
         self._continue_last_index = index
         self._continue_last_key = media.key
         self._last_focus_list = "continue"
-        self._on_select(media)
         return media
 
     def _restore_upnext_selection(self) -> Optional[PlayableMedia]:
@@ -680,7 +683,6 @@ class QueuesPanel(TransparentContainer):
         self._upnext_last_index = index
         self._upnext_last_key = media.key
         self._last_focus_list = "upnext"
-        self._on_select(media)
         return media
 
     def _resolve_restore_index(

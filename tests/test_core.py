@@ -542,3 +542,68 @@ def test_connect_does_not_wait_for_an_address_that_never_answers(plex_service, m
     elapsed = real_time.monotonic() - start
     assert server == "server at https://remote"
     assert elapsed < 2.5, f"waited {elapsed:.1f} s for the dead address"
+
+
+def test_first_episode_of_a_season_comes_from_its_episodes(plex_service, mock_server):
+    """plexapi drops '/children' from a season's key, so fetching it returns the season itself."""
+    from types import SimpleNamespace
+
+    from plexapi.video import Season
+
+    episode = SimpleNamespace(ratingKey=2, index=1, type="episode")
+    season = SimpleNamespace(ratingKey=1, key="/library/metadata/1", type="season", episodes=lambda: [episode])
+    mock_server.fetchItems.return_value = [object.__new__(Season)]
+    assert plex_service._first_episode_in_season(season) is episode
+
+
+def test_search_does_not_undo_a_server_change(plex_service, mock_server, mock_resource):
+    """The user can switch servers from the results while slower servers are still searched."""
+    other = MagicMock(name="other server")
+
+    def switch(_message):
+        plex_service._server = other
+        plex_service._current_resource_id = "other"
+
+    mock_server.search.return_value = []
+    plex_service.refresh_servers = lambda: [mock_resource]
+    try:
+        plex_service.search_all_servers("x", on_status=switch)
+    except RuntimeError:
+        pass
+    assert plex_service.server is other
+    assert plex_service.current_resource_id() == "other"
+
+
+def test_refresh_asks_the_server_for_its_libraries_again(plex_service):
+    """plexapi caches the section list for as long as the server object lives."""
+    from plexapi.base import cached_data_property
+
+    answers = iter([{"1": "Movies"}, {"1": "Movies", "2": "New library"}])
+
+    class FakeLibrary:
+        def sections(self):
+            return list(self._load.values())
+
+        @cached_data_property
+        def _load(self):
+            return next(answers)
+
+    class Server:
+        @cached_data_property
+        def library(self):
+            return FakeLibrary()
+
+    plex_service._server = Server()
+    plex_service._playlist_items_cache["1"] = ["old"]
+    assert plex_service.libraries() == ["Movies"]
+    assert plex_service.libraries() == ["Movies"]
+    assert plex_service.libraries(refresh=True) == ["Movies", "New library"]
+    assert plex_service._playlist_items_cache == {}
+
+
+def test_progress_can_be_sent_to_a_given_server(plex_service, mock_server):
+    other = MagicMock(name="other server")
+    other.fetchItem.side_effect = LookupError("asked the right server")
+    with pytest.raises(LookupError):
+        plex_service.update_progress_by_key("5", 1000, 9000, "paused", server=other)
+    mock_server.fetchItem.assert_not_called()
