@@ -1,6 +1,7 @@
 """First run without VLC: never download while loading, download in the background on first play."""
 from __future__ import annotations
 
+import sys
 import hashlib
 import io
 import zipfile
@@ -30,6 +31,7 @@ def _fake_vlc(root, version):
     return folder
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows uses a portable VLC")
 def test_loading_the_module_never_downloads_vlc(monkeypatch, portable_root):
     """This runs at import time, before any window: no download, no version lookup."""
     monkeypatch.setattr(playback, "_LIBVLC_BOOTSTRAPPED", False)
