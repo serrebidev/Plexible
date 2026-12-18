@@ -18,6 +18,8 @@ TRANSLATION_FUNCTIONS = {"_": 1, "N_": 1, "ngettext": 2}
 def english_afterwards(monkeypatch):
     monkeypatch.delenv("PLEXIBLE_LANGUAGE", raising=False)
     yield
+    # A test may have set it, and it would win over the line below.
+    monkeypatch.delenv("PLEXIBLE_LANGUAGE", raising=False)
     i18n.set_language("en")
 
 
