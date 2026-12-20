@@ -207,3 +207,23 @@ def test_a_failed_copy_puts_the_old_version_back(tmp_path):
         _winapi.CloseHandle(handle)
     assert (app / "_internal" / "version.txt").read_text() == "old"
     assert (app / "my notes.txt").read_text() == "mine"
+
+
+def test_store_copy_leaves_updates_to_the_store(monkeypatch):
+    opened = []
+    monkeypatch.setattr(updater, "store_app_id", lambda: "SerrebiDev.Plexible_x!App")
+    monkeypatch.setattr(updater.os, "startfile", opened.append, raising=False)
+    config = Mock()
+    config.get_auto_check_updates.return_value = True
+    manager = updater.UpdateManager(None, config)
+
+    assert not manager.is_auto_check_enabled()
+    manager.check_for_updates(interactive=False)
+    assert opened == []
+    manager.check_for_updates(interactive=True)
+    assert opened == [updater.STORE_UPDATES_URL]
+    assert manager._check_thread is None
+
+
+def test_a_source_run_is_not_a_store_copy():
+    assert updater.store_app_id() == ""

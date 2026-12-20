@@ -27,7 +27,7 @@ from ..plex_service import (
     SearchHit,
 )
 from .. import screen_reader
-from ..updater import UpdateManager
+from ..updater import UpdateManager, store_app_id
 from ..version import APP_VERSION
 from .about_dialog import report_issue, show_about, serrebi_links
 
@@ -770,6 +770,7 @@ class MainFrame(wx.Frame):
         )
         self._about_item = help_menu.Append(wx.ID_ANY, _("About..."))
         self._auto_update_item.Check(self._update_manager.is_auto_check_enabled())
+        self._auto_update_item.Enable(not store_app_id())
         menu_bar.Append(help_menu, _("&Help"))
 
         self.SetMenuBar(menu_bar)
