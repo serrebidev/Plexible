@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -6,6 +7,26 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
+
+
+def _windows_data(data: bytes, *, protect: bool) -> bytes:
+    """Use Windows account protection without adding a runtime dependency."""
+    import ctypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("ptr", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.addressof(buffer))
+    target = Blob()
+    api = ctypes.windll.crypt32
+    operation = api.CryptProtectData if protect else api.CryptUnprotectData
+    if not operation(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(target.ptr, target.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(target.ptr))
 
 
 class ConfigStore:
@@ -198,6 +219,12 @@ class ConfigStore:
             # The value stays in memory and the next save writes it.
             print(f"[Config] Unable to save {self._config_path}: {error}")
 
+    def description_cache(self, server, account):
+        # Keep thousands of scan results out of every playback progress write.
+        import hashlib
+        profile = hashlib.sha256(f"{server}:{account}".encode()).hexdigest()
+        return self._config_dir / f"audio-description-{profile}.json"
+
     def get_client_id(self) -> str:
         client_id = self.get("client_id")
         if not client_id:
@@ -206,10 +233,24 @@ class ConfigStore:
         return client_id
 
     def get_auth_token(self) -> Optional[str]:
-        return self.get("auth_token")
+        token = self.get("auth_token")
+        if not isinstance(token, str) or not token:
+            return None
+        if not token.startswith("dpapi:"):
+            return token
+        if os.name != "nt":
+            return None
+        try:
+            data = base64.b64decode(token[6:], validate=True)
+            return _windows_data(data, protect=False).decode()
+        except (OSError, ValueError):
+            return None
 
     def set_auth_token(self, token: Optional[str]) -> None:
         if token:
+            if os.name == "nt":
+                data = _windows_data(token.encode(), protect=True)
+                token = "dpapi:" + base64.b64encode(data).decode("ascii")
             self.set("auth_token", token)
         else:
             self.clear("auth_token")

@@ -50,6 +50,11 @@ excluded_imports = [
     'wx.lib.pubsub.core.datamsg',
     'urllib3.contrib.emscripten',
     'urllib3.contrib.emscripten.fetch',
+    # chardet ships these under chardet.pipeline. Its hook also probes bare names.
+    '_format__mypyc',
+    'language__mypyc',
+    'markup__mypyc',
+    'postprocess__mypyc',
     'ascii__mypyc',
     'confusion__mypyc',
     'escape__mypyc',
@@ -74,6 +79,9 @@ added_files = [
 # build_exe.bat fetches it into bin/ with tools/ensure_nvda_controller_client.py.
 added_binaries = []
 if sys.platform == 'win32':
+    import wx
+    # wx.html2 loads WebView2 dynamically, outside PyInstaller's import graph.
+    added_binaries.append((os.path.join(os.path.dirname(wx.__file__), 'WebView2Loader.dll'), '.'))
     nvda_dll = os.path.join(SPECPATH, 'bin', 'nvdaControllerClient.dll')
     if not os.path.isfile(nvda_dll):
         raise SystemExit(

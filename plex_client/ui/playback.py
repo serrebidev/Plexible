@@ -255,7 +255,8 @@ class PlaybackPanel(TransparentContainer):
         self._browser_url: Optional[str] = None
         self._mode: str = "stopped"
         self._is_paused: bool = False
-        self._volume: int = 80
+        volume = config.get("volume", 80) if isinstance(config, ConfigStore) else 80
+        self._volume = volume if type(volume) is int and 0 <= volume <= 100 else 80
         self._muted: bool = False
         self._state_listener: Optional[Callable[[PlaybackState], None]] = None
         self._timeline_callback: Optional[Callable[[PlayableMedia, str, int, int, bool], None]] = None
@@ -493,6 +494,8 @@ class PlaybackPanel(TransparentContainer):
         self._halt_current_playback()
 
         self._current = media
+        self._last_marker = None
+        self._audio_applied = False
         self._direct_url = media.stream_url
         self._browser_url = media.browser_url or media.stream_url
         self._is_paused = False
@@ -766,13 +769,23 @@ class PlaybackPanel(TransparentContainer):
             return f"{prefix}{value}"
 
     def stop(self) -> None:
+        # A stop also cancels an item still waiting for the first-run VLC
+        # download; otherwise it starts playing once the download finishes.
+        self._vlc_download_media = None
         if self._mode == "stopped" and not self._current:
             return
         final_position = self._current_position()
         duration = self._current_duration()
         self._notify_timeline_state("stopped", final_position, duration, sync=True)
+        self._finish_stop()
+
+    def _finish_if_current(self, player, ended):
+        if self._vlc_player is player and not self._is_destroying():
+            self._finish_stop(ended)
+
+    def _finish_stop(self, ended=False) -> None:
         # Announce before clearing _current so we can mention the title
-        if self._current:
+        if self._current and not ended:
             self._announce_accessible(_("Stopped: {title}", title=self._current.title))
         self._halt_current_playback()
         self._current = None
@@ -825,9 +838,15 @@ class PlaybackPanel(TransparentContainer):
 
     def stop_playback(self) -> bool:
         """Stop because the user asked; stop() alone is also the end of an item."""
+        # During the first-run VLC download nothing is playing yet, so stop()
+        # is never reached; cancel the waiting item here instead.
+        pending_download = self._vlc_download_media is not None
+        self._vlc_download_media = None
         active = bool(self._current or self._mode != "stopped")
         if active:
             self.stop()
+        elif pending_download:
+            self._header.SetLabel(_("Nothing is playing."))
         if self._user_stop_callback:
             self._user_stop_callback()
         return active
@@ -855,6 +874,8 @@ class PlaybackPanel(TransparentContainer):
 
     def set_volume(self, value: int, update_slider: bool = True) -> bool:
         value = max(0, min(100, value))
+        if self._volume != value and isinstance(self._config, ConfigStore):
+            self._config.set("volume", value)
         self._volume = value
         if value > 0 and self._muted:
             self._muted = False
@@ -1022,7 +1043,7 @@ class PlaybackPanel(TransparentContainer):
             event.Skip()
             return
         self._destroying = True
-        self._halt_current_playback()
+        self._halt_current_playback(release_instance=True)
         self._cancel_pending_timers()
         self._release_libvlc()
         event.Skip()
@@ -1033,11 +1054,20 @@ class PlaybackPanel(TransparentContainer):
 
     # ------------------------------------------------------------- Playback helpers
 
-    def _stop_libvlc_only(self) -> None:
+    def _stop_libvlc_only(self, release_instance: bool = False) -> None:
         self._cancel_libvlc_timer()
+        if getattr(self, "_marker_timer", None):
+            self._marker_timer.Stop()
+            self._marker_timer = None
         self._cancel_resume_timer()
         self._detach_libvlc_events()
         player = self._vlc_player
+        instance = None
+        if release_instance:
+            # The instance changes hands here instead of being released by
+            # the caller: releasing it while the worker thread is still
+            # stopping a player created from it races that stop.
+            instance, self._vlc_instance = self._vlc_instance, None
         if player is not None:
             # Stopping a video blocks until VLC has closed its picture in our
             # window, and that window can only answer once this (GUI) thread
@@ -1048,10 +1078,15 @@ class PlaybackPanel(TransparentContainer):
             self._vlc_drawable = None
             threading.Thread(
                 target=_stop_and_release_player,
-                args=(player,),
+                args=(player, instance),
                 name="LibVLCStop",
                 daemon=True,
             ).start()
+        elif instance is not None:
+            try:
+                instance.release()
+            except Exception:
+                pass
         self._libvlc_check_attempts = 0
 
     def _new_vlc_player(self) -> None:
@@ -1111,8 +1146,17 @@ class PlaybackPanel(TransparentContainer):
             # Runs on a LibVLC thread.
             wx.CallAfter(self._handle_libvlc_failure, "LibVLC reported an error while streaming.", player)
 
+        def ended(_event):
+            wx.CallAfter(check_end)
+
+        def check_end():
+            if self._vlc_player is player and not self._is_destroying() and player.get_state() == vlc.State.Ended:
+                self._cancel_timeline_poll()
+                self._poll_timeline()
+
         try:
             manager.event_attach(vlc.EventType.MediaPlayerEncounteredError, on_error)
+            manager.event_attach(vlc.EventType.MediaPlayerEndReached, ended)
         except Exception:
             pass
 
@@ -1120,6 +1164,7 @@ class PlaybackPanel(TransparentContainer):
         if self._vlc_event_manager and vlc is not None:
             try:
                 self._vlc_event_manager.event_detach(vlc.EventType.MediaPlayerEncounteredError)
+                self._vlc_event_manager.event_detach(vlc.EventType.MediaPlayerEndReached)
             except Exception:
                 pass
         self._vlc_event_manager = None
@@ -1128,8 +1173,8 @@ class PlaybackPanel(TransparentContainer):
         self._libvlc_candidates = []
         self._libvlc_candidate_index = 0
 
-    def _halt_current_playback(self) -> None:
-        self._stop_libvlc_only()
+    def _halt_current_playback(self, release_instance: bool = False) -> None:
+        self._stop_libvlc_only(release_instance=release_instance)
         self._cancel_timeline_poll()
         self._exit_fullscreen()
         self._notify_timeline_reset()
@@ -1173,6 +1218,18 @@ class PlaybackPanel(TransparentContainer):
         media.add_option(f":http-user-agent={APP_USER_AGENT}")
         media.add_option(":no-video-title-show")
         media.add_option(":no-osd")
+        if self._current and self._current.media_type in ("movie", "episode"):
+            if self._current.audio_index is not None:
+                media.add_option(f":audio-track={self._current.audio_index}")
+            if self._current.subtitle_index is not None:
+                media.add_option(f":sub-track={self._current.subtitle_index}")
+            else:
+                media.add_option(":sub-track=-1")
+        if isinstance(self._config, ConfigStore):
+            device = self._config.get("audio_device")
+            if device:
+                self._vlc_player.audio_output_device_set(None, device.encode())
+        self._audio_applied = False
         if self._resume_offset:
             resume_seconds = max(0.0, self._resume_offset / 1000.0)
             media.add_option(f":start-time={resume_seconds:.3f}")
@@ -1201,6 +1258,8 @@ class PlaybackPanel(TransparentContainer):
             return False
         self._libvlc_check_attempts = 0
         self._schedule_libvlc_check()
+        if self._current and self._current.media_type in ("movie", "episode"):
+            self._marker_timer = wx.CallLater(300, self._watch_video, self._vlc_player)
         return True
 
     def _prepare_libvlc_environment(self, force: bool = False) -> None:
@@ -1385,7 +1444,7 @@ class PlaybackPanel(TransparentContainer):
         state = self._vlc_player.get_state()
         if state in (vlc.State.Playing, vlc.State.Paused):
             self._libvlc_check_attempts = 0
-            self._handle_playback_start("libvlc")
+            self._handle_playback_start("libvlc", paused=state == vlc.State.Paused)
             return
         if state in (vlc.State.Opening, vlc.State.Buffering, vlc.State.NothingSpecial):
             if self._libvlc_check_attempts < self._libvlc_max_start_checks:
@@ -1543,7 +1602,7 @@ class PlaybackPanel(TransparentContainer):
         state = "paused" if self._is_paused else "playing"
         self._notify_timeline_state(state, max(0, int(position)), duration, sync=sync)
 
-    def _handle_playback_start(self, mode: str) -> None:
+    def _handle_playback_start(self, mode: str, paused: bool = False) -> None:
         if not self._current:
             return
         duration = self._current_duration()
@@ -1554,8 +1613,17 @@ class PlaybackPanel(TransparentContainer):
                     position = max(0, int(self._vlc_player.get_time()))
                 except Exception:
                     position = 0
-            self._start_timeline_poll()
-            self._notify_timeline_state("playing", position, duration)
+            self.apply_audio_preference(self._current)
+            if paused:
+                # The user paused before the start check ran: the start still
+                # counts, but Plex hears "paused", not "playing", and the
+                # timeline poll stays off.
+                self._is_paused = True
+                self._cancel_timeline_poll()
+                self._notify_timeline_state("paused", position, duration)
+            else:
+                self._start_timeline_poll()
+                self._notify_timeline_state("playing", position, duration)
             self._maybe_seek_to_resume(initial=True)
         else:
             self._cancel_timeline_poll()
@@ -1737,9 +1805,10 @@ class PlaybackPanel(TransparentContainer):
             self._notify_timeline_state("paused", position, duration)
             self._start_timeline_poll()
         elif state in (vlc.State.Ended, vlc.State.Stopped):
-            final_position = (duration or position) if state == vlc.State.Ended else position
-            self._notify_timeline_state("stopped", final_position, duration)
-            wx.CallAfter(self.stop)
+            ended = state == vlc.State.Ended
+            self._notify_timeline_state("stopped", (duration or position) if ended else position, duration)
+            if self._current and self._vlc_player:
+                wx.CallAfter(PlaybackPanel._finish_if_current, self, self._vlc_player, ended)
         elif state == vlc.State.Error:
             self._handle_libvlc_failure("LibVLC reported an error while streaming.", self._vlc_player)
         else:
@@ -1772,6 +1841,137 @@ class PlaybackPanel(TransparentContainer):
         self._last_timeline_state = None
         self._last_timeline_position = 0
         self._reset_seek_slider()
+
+    def _tracks(self, subtitles=False):
+        player = self._vlc_player
+        if not player or not self._current:
+            return []
+        tracks = player.video_get_spu_description() if subtitles else player.audio_get_track_description()
+        details = self._current.video
+        labels = (details.subtitles if subtitles else details.audio) if details else ()
+        rows = [(key, name) for key, name in (tracks or []) if key >= 0]
+        return [(key, labels[i] if len(labels) == len(rows) else
+                 (name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)))
+                for i, (key, name) in enumerate(rows)]
+
+    def apply_audio_preference(self, media):
+        if not media or media is not self._current or not media.video or self._audio_applied:
+            return
+        details = media.video
+        index = media.audio_index
+        if index is None and details.show:
+            saved = self._config.get("show_audio", {}).get(self._show_key(details.show))
+            if saved in details.audio:
+                index = details.audio.index(saved)
+        if index is None and self._config.get("prefer_ad", True):
+            index = details.described
+        if index is None:
+            self._audio_applied = True
+            return
+        tracks = self._tracks()
+        if len(tracks) == len(details.audio) and 0 <= index < len(tracks):
+            self._audio_applied = self._vlc_player.audio_set_track(tracks[index][0]) == 0
+            if self._audio_applied and index == details.described:
+                self._announce_accessible(_("Audio described"))
+
+    def _show_key(self, show):
+        return f"{self._config.get_selected_server()}:{show}"
+
+    def choose_track(self, subtitles=False):
+        tracks = self._tracks(subtitles)
+        if not tracks:
+            self._announce_accessible(_("No tracks available."))
+            return
+        player, media = self._vlc_player, self._current
+        if subtitles:
+            tracks.insert(0, (-1, _("Off")))
+        active = player.video_get_spu() if subtitles else player.audio_get_track()
+        title = _("Subtitles") if subtitles else _("Audio track")
+        with wx.SingleChoiceDialog(self, title, title, [name for key, name in tracks]) as dialog:
+            dialog.SetSelection(next((i for i, row in enumerate(tracks) if row[0] == active), 0))
+            if dialog.ShowModal() != wx.ID_OK or player is not self._vlc_player or media is not self._current:
+                return
+            index = dialog.GetSelection()
+        key, label = tracks[index]
+        result = player.video_set_spu(key) if subtitles else player.audio_set_track(key)
+        if not subtitles and result == 0:
+            self._audio_applied = True
+        self._announce_accessible(label if result == 0 else _("Unable to switch tracks."))
+
+    def choose_device(self):
+        if not self._ensure_libvlc() or not self._vlc_player:
+            wx.Bell()
+            return
+        devices = [("", _("System default"))]
+        head = self._vlc_player.audio_output_device_enum()
+        node = head
+        try:
+            while node:
+                device = node.contents
+                if device.device and device.description:
+                    devices.append((device.device.decode(), device.description.decode("utf8", "replace")))
+                node = device.next
+        finally:
+            if head:
+                vlc.libvlc_audio_output_device_list_release(head)
+        title = _("Audio output")
+        with wx.SingleChoiceDialog(self, title, title, [label for key, label in devices]) as dialog:
+            saved = self._config.get("audio_device")
+            dialog.SetSelection(next((i for i, row in enumerate(devices) if row[0] == saved), 0))
+            if dialog.ShowModal() == wx.ID_OK:
+                key, label = devices[dialog.GetSelection()]
+                self._config.set("audio_device", key)
+                if self._vlc_player:
+                    self._vlc_player.audio_output_device_set(None, key.encode() or None)
+                self._announce_accessible(label)
+
+    def _watch_video(self, player):
+        # Short markers can fall entirely between the five-second progress reports.
+        if self._is_destroying() or player is not self._vlc_player or not self._current:
+            return
+        if player.get_state() == vlc.State.Playing:
+            self.apply_audio_preference(self._current)
+            if self._resume_applied:
+                self._check_marker(self._current_position())
+        self._marker_timer = wx.CallLater(400, self._watch_video, player)
+
+    def _marker(self, position):
+        video = self._current.video if self._current else None
+        if video:
+            return next((row for row in video.markers if row[0] <= position < row[1]), None)
+
+    def _check_marker(self, position):
+        marker = self._marker(position)
+        if marker == self._last_marker:
+            return
+        self._last_marker = marker
+        if marker:
+            if marker[2] == "intro" and self._config.get("skip_intros") and self.seek_to(marker[1]):
+                self._announce_accessible(_("Intro skipped."))
+            else:
+                self._announce_accessible(_("Press Ctrl+K to skip the intro or credits."))
+
+    def jump(self, action):
+        media = self._current
+        if not media:
+            wx.Bell()
+            return
+        position = self._current_position()
+        target = None
+        if action == "marker":
+            marker = self._marker(position)
+            if marker:
+                target = marker[1]
+        elif action == "chapter" and media.video:
+            target = next((t for t in media.video.chapters if t > position + 500), None)
+        elif action == "time":
+            value = wx.GetNumberFromUser(_("Go to time"), _("Seconds"), "Plexible",
+                                         position // 1000, 0, self._current_duration() // 1000, self)
+            if value < 0 or media is not self._current:
+                return
+            target = value * 1000
+        if target is None or not self.seek_to(target):
+            self._announce_accessible(_("No available seek target."))
 
     def _announce_accessible(self, message: str) -> None:
         """Speak a transport change (stop, pause, resume) and flash it in the header.
@@ -2004,11 +2204,13 @@ class PlaybackPanel(TransparentContainer):
         return True, None
 
 
-def _stop_and_release_player(player: object) -> None:
+def _stop_and_release_player(player: object, instance: object = None) -> None:
     """Silence, stop and free a LibVLC player off the GUI thread.
 
     Closing a video read from the middle of a remote file can take ~10 s;
-    muting first keeps the old sound from running on meanwhile.
+    muting first keeps the old sound from running on meanwhile. The instance,
+    when the caller hands it over, is released last: nothing created from it
+    is still being torn down by then.
     """
     try:
         player.audio_set_mute(True)  # type: ignore[attr-defined]
@@ -2022,3 +2224,8 @@ def _stop_and_release_player(player: object) -> None:
         player.release()  # type: ignore[attr-defined]
     except Exception:
         pass
+    if instance is not None:
+        try:
+            instance.release()  # type: ignore[attr-defined]
+        except Exception:
+            pass

@@ -410,7 +410,7 @@ def test_videos_still_resume_where_they_were_left(plex_service, kind):
     with patch.object(plex_service, "ensure_server", return_value=MagicMock(_token="t")):
         playable = plex_service.to_playable(node)
     assert playable.resume_offset == 15220
-    node.getStreamURL.assert_called_once_with(offset=15220)
+    node.getStreamURL.assert_called_once_with(offset=0)
 
 
 def _hub(hub_type, items, identifier="hub"):

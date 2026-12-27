@@ -25,6 +25,9 @@ from typing import Any
 DEFAULT_HOST = "git.serrebiradio.com"
 DEFAULT_OWNER = "serrebi"
 DEFAULT_REPO = "Plexible"
+# A server that accepts the connection but never answers must not hang a
+# release forever; every request gives up after this long.
+REQUEST_TIMEOUT = 120
 
 
 class ForgejoError(RuntimeError):
@@ -47,13 +50,18 @@ def _request(
         headers["Content-Type"] = content_type
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         detail = ""
         with contextlib.suppress(OSError):
             detail = exc.read().decode("utf-8", "replace")
         raise ForgejoError(f"{method} {url} failed: HTTP {exc.code} {detail}".strip()) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        # DNS failures, refused connections and timeouts land here; report
+        # them like HTTP failures instead of leaking a raw traceback.
+        reason = getattr(exc, "reason", exc)
+        raise ForgejoError(f"{method} {url} failed: {reason}") from exc
     if not body:
         return None
     try:

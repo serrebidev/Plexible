@@ -276,6 +276,91 @@ def test_the_next_episode_starts_when_one_ends(window):
     assert window.pump(lambda: panel.played == ["2"])
 
 
+def test_repeat_one_restarts_current_movie_without_advancing(window):
+    frame, service, panel = window.connected()
+    frame._change_repeat()
+    service.next_media = _media("2", service.server)
+    _finish(frame, _media("1", service.server, offset=35000))
+    assert window.pump(lambda: panel.played == ["1"])
+    assert panel.current.resume_offset == 0
+
+
+def test_live_channel_never_reports_progress_to_the_library(window):
+    frame, service, panel = window.connected()
+    live = _media("3", service.server, kind="live")
+    frame._handle_timeline_update(live, "stopped", 100000, 100000)
+    assert not frame._autoplay_flagged and not service.sent
+    assert not window.config.get_pending_progress("A")
+
+
+def test_restart_does_not_reuse_saved_offset(window):
+    frame, service, panel = window.connected()
+    media = _media("1", service.server, offset=25000)
+    frame._selected_object = media.item
+    frame._selected_playable = media
+    frame._play_selection(restart=True)
+    assert panel.current.resume_offset == 0
+    assert not frame._last_positions
+
+
+def test_channel_guide_shortcut_uses_highlighted_channel(window):
+    from plex_client.ui.online import choose
+
+    frame = window.open()
+
+    def guide():
+        dialog = next(w for w in wx.GetTopLevelWindows() if isinstance(w, wx.Dialog) and w.IsModal())
+        choices = next(w for w in dialog.GetChildren() if isinstance(w, wx.ListBox))
+        choices.SetSelection(1)
+        button = next(w for w in dialog.GetChildren() if isinstance(w, wx.Button) and w.GetLabel() == "Guide")
+        dialog.ProcessEvent(wx.CommandEvent(wx.EVT_MENU.typeId, button.GetId()))
+
+    wx.CallAfter(guide)
+    assert choose(frame, "Channels", ["One", "Two"], channels=True) == (1, "guide")
+
+
+def test_free_catalog_episode_opens_inside_app_and_back_restores_selection(window):
+    from plex_client.ui.vod import CatalogDialog
+
+    frame = window.open()
+    played = []
+    with CatalogDialog(frame, lambda parent, title, url: played.append((title, url))) as dialog:
+        dialog.api.categories = lambda: [{"title": "Featured", "key": "/hubs/featured"}]
+        pages = {
+            "/hubs/featured": [{"title": "Series", "key": "/show/children", "type": "show"}],
+            "/show/children": [{"title": "Season", "key": "/season/children", "type": "season"}],
+            "/season/children": [{"title": "Pilot", "type": "episode",
+                                  "publicPagesURL": "https://watch.plex.tv/show/test/season/1/episode/1"}],
+        }
+
+        def titles(row, start):
+            assert threading.current_thread() is not threading.main_thread()
+            return pages[row["key"]], None
+
+        dialog.api.titles = titles
+        dialog.list.SetSelection(2)
+        selections = []
+
+        def step():
+            if not dialog or not dialog.IsModal():
+                return
+            if dialog.open.IsEnabled():
+                if played:
+                    dialog.go_back(None)
+                    selections.append(dialog.list.GetStringSelection())
+                    dialog.EndModal(wx.ID_OK)
+                    return
+                dialog.activate(None)
+            wx.CallLater(10, step)
+
+        wx.CallAfter(step)
+        timeout = wx.CallLater(3000, dialog.EndModal, wx.ID_CANCEL)
+        assert dialog.ShowModal() == wx.ID_OK
+        timeout.Stop()
+        assert played == [("Pilot", "https://watch.plex.tv/show/test/season/1/episode/1")]
+        assert selections == ["Season"]
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_pressing_stop_during_the_credits_starts_nothing(window, slow):
     frame, service, panel = window.connected()

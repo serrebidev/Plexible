@@ -408,6 +408,14 @@ class QueuesPanel(TransparentContainer):
     def show_placeholders(self, continue_message: str, up_next_message: str) -> None:
         self._continue_items.clear()
         self._upnext_items.clear()
+        # The queues are gone (sign-out, library error): forget where the
+        # selection was, or the next server's queues would restore a position
+        # from the previous account and auto-select the wrong item.
+        self._continue_last_key = None
+        self._continue_last_index = -1
+        self._upnext_last_key = None
+        self._upnext_last_index = -1
+        self._last_focus_list = None
         self._set_placeholder(self._continue_list, self._continue_placeholder, continue_message)
         self._set_placeholder(self._upnext_list, self._upnext_placeholder, up_next_message)
         self._on_select(None)

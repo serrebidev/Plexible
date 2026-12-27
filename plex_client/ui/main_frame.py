@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+import json
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
@@ -11,6 +13,7 @@ from plexapi.library import LibrarySection
 from plexapi.myplex import MyPlexAccount, MyPlexResource
 from plexapi.server import PlexServer
 
+from ..video import described_titles, matches_scope, video_details
 from ..auth import AuthError, AuthManager
 from ..config import ConfigStore
 from .. import i18n
@@ -33,6 +36,7 @@ from .about_dialog import report_issue, show_about, serrebi_links
 
 # Plex type codes -> labels shown to the user (translated where displayed).
 _TYPE_LABELS: Dict[str, str] = {
+    "live": N_("Live TV"),
     "movie": N_("Movie"),
     "show": N_("Show"),
     "season": N_("Season"),
@@ -570,6 +574,7 @@ from .content_panel import (
 )
 from .navigation import NavigationTree
 from .playback import PlaybackPanel, SEEK_STEP_MS
+from .online import OnlineMenu
 from .wx_language import menu_shortcut
 
 
@@ -674,7 +679,7 @@ class MainFrame(wx.Frame):
         top_splitter.SetAccessible(NamedAccessible(_("Metadata Splitter"), "pane"))
         self._metadata_panel = MetadataPanel(
             top_splitter,
-            on_play=self._start_playback,
+            on_play=self._play_metadata,
             on_radio=self._handle_radio_action,
         )
         self._metadata_panel.set_status_message(_("Connecting..."))
@@ -728,6 +733,8 @@ class MainFrame(wx.Frame):
         menu_bar = wx.MenuBar()
         file_menu = wx.Menu()
         self._signin_item = file_menu.Append(wx.ID_ANY, _("Sign In...") + menu_shortcut("Ctrl+I"))
+        self._link_item = file_menu.Append(wx.ID_ANY, _("Sign in with link code..."))
+        self.Bind(wx.EVT_MENU, lambda event: self._handle_sign_in(event, link_code=True), self._link_item)
         self._signout_item = file_menu.Append(wx.ID_ANY, _("Sign Out"))
         file_menu.AppendSeparator()
         self._refresh_item = file_menu.Append(wx.ID_REFRESH, _("Refresh Libraries") + menu_shortcut("F5"))
@@ -736,6 +743,7 @@ class MainFrame(wx.Frame):
         file_menu.AppendSeparator()
         exit_item = file_menu.Append(wx.ID_EXIT, _("Exit") + menu_shortcut("Ctrl+Q"))
         menu_bar.Append(file_menu, _("&File"))
+        self._build_plex_menu(menu_bar)
 
         player_menu = wx.Menu()
         self._player_play_item = player_menu.Append(wx.ID_ANY, _("Play") + menu_shortcut("Space"))
@@ -757,6 +765,8 @@ class MainFrame(wx.Frame):
         self._player_menu = player_menu
 
         help_menu = wx.Menu()
+        shortcuts = help_menu.Append(wx.ID_HELP, _("Keyboard commands") + menu_shortcut("F1"))
+        self.Bind(wx.EVT_MENU, self._keyboard_commands, shortcuts)
         self._dark_mode_item = help_menu.AppendCheckItem(wx.ID_ANY, _("Dark Mode") + menu_shortcut("Ctrl+Shift+D"))
         self._dark_mode_item.Check(self._config.get_ui_theme() == "dark")
         help_menu.AppendSubMenu(self._build_language_menu(), _("La&nguage"))
@@ -802,6 +812,315 @@ class MainFrame(wx.Frame):
         self._install_accelerators()
         self._update_menu_state()
         self._refresh_player_menu()
+
+    def _keyboard_commands(self, event):
+        labels = []
+        bar = self.GetMenuBar()
+        for index in range(bar.GetMenuCount()):
+            for item in bar.GetMenu(index).GetMenuItems():
+                command, tab, shortcut = item.GetItemLabel().partition("\t")
+                if tab:
+                    labels.append(shortcut + " — " + command.replace("&", ""))
+        with wx.SingleChoiceDialog(self, _("Keyboard commands"), "Plexible", labels) as dialog:
+            dialog.ShowModal()
+
+    def _build_plex_menu(self, bar):
+        menu = wx.Menu()
+
+        def add(label, handler, key=""):
+            item = menu.Append(wx.ID_ANY, label + (menu_shortcut(key) if key else ""))
+            self.Bind(wx.EVT_MENU, lambda event: handler(), item)
+
+        def setting(label, key):
+            item = menu.AppendCheckItem(wx.ID_ANY, label)
+            item.Check(bool(self._config.get(key, key == "prefer_ad")))
+            self.Bind(wx.EVT_MENU, lambda event: self._config.set(key, event.IsChecked()), item)
+
+        add(_("Search video..."), lambda: self._handle_search(None, "video"))
+        add(_("Search music..."), lambda: self._handle_search(None, "music"))
+        add(_("Christmas video"), lambda: self._handle_search(None, "video", "Christmas"))
+        add(_("Christmas music"), lambda: self._handle_search(None, "music", "Christmas"))
+        add(_("Audio described..."), self._browse_described)
+        add(_("Rescan audio description..."), lambda: self._browse_described(True))
+        self._online = OnlineMenu(self, menu)
+        menu.AppendSeparator()
+        add(_("Play selection"), lambda: self._play_selection(), "Ctrl+P")
+        add(_("Play from beginning"), lambda: self._play_selection(restart=True), "Ctrl+Shift+P")
+        add(_("Play with options..."), lambda: self._play_selection(options=True), "Shift+Enter")
+        add(_("Shuffle album, artist or playlist"), self._shuffle_selection, "Ctrl+H")
+        add(_("Add to playing queue"), self._add_to_queue, "Ctrl+U")
+        add(_("Add to playlist..."), self._add_to_playlist, "Ctrl+Shift+U")
+        add(_("Remote video quality..."), self._remote_quality)
+        add(_("Mark watched or unwatched"), self._toggle_watched, "Ctrl+W")
+        add(_("Copy Plex link"), self._copy_link, "Ctrl+Shift+C")
+        menu.AppendSeparator()
+        add(_("Audio track"), lambda: self._playback_panel.choose_track(), "Ctrl+Alt+A")
+        add(_("Subtitles"), lambda: self._playback_panel.choose_track(True), "Ctrl+Alt+S")
+        add(_("Audio output"), lambda: self._playback_panel.choose_device())
+        add(_("Go to time"), lambda: self._playback_panel.jump("time"), "Ctrl+G")
+        add(_("Next chapter"), lambda: self._playback_panel.jump("chapter"), "Ctrl+Alt+C")
+        add(_("Skip intro or credits"), lambda: self._playback_panel.jump("marker"), "Ctrl+K")
+        setting(_("Automatically skip intros"), "skip_intros")
+        setting(_("Prefer audio description"), "prefer_ad")
+        setting(_("Read summaries"), "read_summaries")
+        self._repeat = 0
+        add(_("Change repeat mode"), self._change_repeat, "Ctrl+R")
+        bar.Append(menu, _("Ple&x"))
+
+    def _play_selection(self, **kwargs):
+        if not self._selected_object or not self._play_selected_object(self._selected_object, **kwargs):
+            wx.Bell()
+
+    def _shuffle_selection(self):
+        item = self._selected_object
+        if isinstance(item, PlexObject) and item.type in ("album", "artist", "playlist"):
+            self._start_playlist_session(item, shuffle=True)
+        else:
+            self._set_status(_("Select an album, artist or playlist."))
+
+    def _change_repeat(self):
+        self._repeat = (self._repeat + 1) % 3
+        self._autoplay_candidates.clear()
+        self._autoplay_sources.clear()
+        self._autoplay_flagged.clear()
+        self._radio_pending_sessions.clear()
+        self._set_status((_("Repeat off"), _("Repeat current item"), _("Repeat queue"))[self._repeat])
+
+    def _library_action(self, work, done):
+        service = self._service
+        if not service:
+            wx.Bell()
+            return
+        server = service.current_resource_id()
+
+        def finish(result, failed):
+            if self._closing or self._service is not service or service.current_resource_id() != server:
+                return
+            if failed:
+                self._set_status(_("Plex could not complete this action."))
+            else:
+                done(result)
+
+        def worker():
+            try:
+                result = work(service)
+            except Exception:
+                wx.CallAfter(finish, None, True)
+            else:
+                wx.CallAfter(finish, result, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _copy_link(self):
+        item = self._selected_object
+
+        def copy(url):
+            if not url.startswith("https://app.plex.tv/") or "x-plex-token" in url.lower() or not wx.TheClipboard.Open():
+                self._set_status(_("Cannot copy this link."))
+                return
+            try:
+                ok = wx.TheClipboard.SetData(wx.TextDataObject(url))
+                if ok:
+                    wx.TheClipboard.Flush()
+            finally:
+                wx.TheClipboard.Close()
+            self._set_status(_("Plex link copied.") if ok else _("Cannot copy this link."))
+
+        self._library_action(lambda service: item.getWebURL(), copy)
+
+    def _toggle_watched(self):
+        item = self._selected_object
+
+        def toggle(service):
+            if item.type not in {"movie", "episode"}:
+                raise ValueError
+            item.reload()
+            watched = bool(item.viewCount)
+            if watched:
+                item.markUnplayed()
+            else:
+                item.markPlayed()
+            return watched
+
+        def done(watched):
+            self._set_status(_("Marked unwatched.") if watched else _("Marked watched."))
+            self._refresh_watch_queues()
+
+        self._library_action(toggle, done)
+
+    def _remote_quality(self):
+        title = _("Remote video quality...")
+        rates = [0, 1500, 3000, 5000, 10000, 20000]
+        choices = [_("Original")] + [f"{rate} kbps" for rate in rates[1:]]
+        with wx.SingleChoiceDialog(self, title, title, choices) as dialog:
+            saved = self._config.get("remote_bitrate")
+            dialog.SetSelection(rates.index(saved) if saved in rates else 0)
+            if dialog.ShowModal() == wx.ID_OK:
+                self._config.set("remote_bitrate", rates[dialog.GetSelection()])
+                self._selected_playable = None
+                self._refresh_watch_queues()
+
+    def _add_to_playlist(self):
+        item = self._selected_object
+        title = _("Add to playlist...")
+
+        def lists(service):
+            if item.type not in {"movie", "episode", "track"}:
+                raise ValueError
+            return [p for p in service.playlists(playlist_type=item.listType) if not p.smart]
+
+        def select(playlists):
+            labels = [_("Create playlist...")] + [p.title for p in playlists]
+            with wx.SingleChoiceDialog(self, title, title, labels) as dialog:
+                if dialog.ShowModal() != wx.ID_OK:
+                    return
+                index = dialog.GetSelection()
+            name = None
+            if not index:
+                name = wx.GetTextFromUser(_("Playlist name"), title, parent=self).strip()
+                if not name:
+                    return
+            playlist = playlists[index - 1] if index else None
+            self._library_action(lambda service: service.add_to_playlist(item, playlist, name),
+                                 lambda result: self._set_status(_("Added to playlist.")))
+
+        self._library_action(lists, select)
+
+    def _add_to_queue(self):
+        session, item = self._active_queue_session, self._selected_object
+        if not session:
+            self._set_status(_("Start an album or playlist first."))
+            return
+
+        def done(result):
+            if session is self._active_queue_session:
+                self._update_queue_display(session, self._playback_panel._current, focus=False)
+                self._set_status(_("Added to queue."))
+
+        self._library_action(lambda service: session.queue.addItem(item), done)
+
+    def _browse_described(self, reset=False):
+        service = self._service
+        if not service or getattr(self, "_scanning", False):
+            wx.Bell()
+            return
+        server_id = service.current_resource_id()
+        self._scanning = True
+        self._set_status(_("Checking for audio description..."))
+
+        def cancelled():
+            return self._closing or service is not self._service or service.current_resource_id() != server_id
+
+        def progress(section, count):
+            if not cancelled():
+                self._set_status(_("Checked {count} titles in {section}.", count=count, section=section))
+
+        def scan():
+            try:
+                server = service.ensure_server()
+                cache_file = self._config.description_cache(server.machineIdentifier, service._account.id)
+                cache = {}
+                if not reset and cache_file.is_file():
+                    try:
+                        stored = json.loads(cache_file.read_text(encoding="utf-8"))
+                        if isinstance(stored, dict):
+                            cache = stored
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    rows = described_titles(server, cache, cancelled,
+                                            lambda *args: wx.CallAfter(progress, *args))
+                finally:
+                    try:
+                        temp = cache_file.with_suffix(".tmp")
+                        temp.write_text(json.dumps(cache), encoding="utf-8")
+                        temp.replace(cache_file)
+                    except OSError:
+                        print("[Plex] Unable to save the audio description cache.")
+            except Exception:
+                rows = None
+            wx.CallAfter(show, rows)
+
+        def show(rows):
+            self._scanning = False
+            if cancelled():
+                return
+            if not rows:
+                self._set_status(_("No described titles found.") if rows == [] else _("Plex could not complete this action."))
+                return
+            title = _("Audio described")
+            with wx.SingleChoiceDialog(self, title, title, [row[1] for row in rows]) as dialog:
+                if dialog.ShowModal() != wx.ID_OK or cancelled():
+                    return
+                key = rows[dialog.GetSelection()][2]
+
+            def resolve(service):
+                server = service.ensure_server()
+                media = service.to_playable(server.fetchItem(int(key)))
+                media.video = video_details(server, key)
+                media.audio_index = media.video.described
+                return media
+
+            def play(media, error):
+                if not media:
+                    self._set_status(_("Nothing available to play."))
+                    return
+                self._start_playback(media)
+                self._queue_manual_play(media)
+
+            self._play_in_background(resolve, play)
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _choose_video_options(self, media):
+        details = media.video
+        if not details:
+            return False
+        with wx.Dialog(self, title=_("Play with options...")) as dialog:
+            layout = wx.BoxSizer(wx.VERTICAL)
+
+            def choice(label, values):
+                layout.Add(wx.StaticText(dialog, label=label), 0, wx.ALL, 6)
+                control = wx.Choice(dialog, choices=values, name=label)
+                control.SetSelection(0)
+                layout.Add(control, 0, wx.EXPAND | wx.ALL, 6)
+                return control
+
+            audio = choice(_("Audio track"), [_("Default"), *details.audio])
+            subtitles = choice(_("Subtitles"), [_("Off"), *details.subtitles])
+            start = choice(_("Start at"), [_("Resume"), _("Beginning"), _("Go to time")])
+            remember = wx.CheckBox(dialog, label=_("Remember audio for this show"))
+            saved = dict(self._config.get("show_audio", {}))
+            key = self._playback_panel._show_key(details.show)
+            if details.show:
+                remember.SetValue(True)
+                if saved.get(key) in details.audio:
+                    audio.SetSelection(details.audio.index(saved[key]) + 1)
+                layout.Add(remember, 0, wx.ALL, 6)
+            else:
+                remember.Hide()
+            layout.Add(dialog.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL, 8)
+            dialog.SetSizerAndFit(layout)
+            audio.SetFocus()
+            if dialog.ShowModal() != wx.ID_OK:
+                return False
+            if start.GetSelection() == 1:
+                media.resume_offset = 0
+            elif start.GetSelection() == 2:
+                seconds = wx.GetNumberFromUser(_("Go to time"), _("Seconds"), "Plexible",
+                                               0, 0, int(media.item.duration or 0) // 1000, self)
+                if seconds < 0:
+                    return False
+                media.resume_offset = seconds * 1000
+            media.audio_index = audio.GetSelection() - 1 if audio.GetSelection() else None
+            media.subtitle_index = subtitles.GetSelection() - 1 if subtitles.GetSelection() else None
+            if details.show:
+                if remember.IsChecked() and media.audio_index is not None:
+                    saved[key] = details.audio[media.audio_index]
+                else:
+                    saved.pop(key, None)
+                self._config.set("show_audio", saved)
+        return True
 
     def _install_accelerators(self) -> None:
         entries = [
@@ -1080,7 +1399,11 @@ class MainFrame(wx.Frame):
         self._selected_playlist = None
         self._active_playlist_key = None
         self._radio_options = []
-        self._radio_pending_sessions.clear()
+        if plex_object and self._config.get("read_summaries"):
+            summary = vars(plex_object).get("summary") if hasattr(plex_object, "__dict__") else None
+            if summary:
+                wx.CallLater(500, lambda: self._announce_screen_reader(summary, interrupt=True)
+                             if not self._closing and self._selected_object is plex_object else None)
         self._radio_loading = False
         # Invalidate any radio lookup still in flight for the previous selection;
         # otherwise its result lands on this selection and offers the wrong station.
@@ -1629,7 +1952,7 @@ class MainFrame(wx.Frame):
         self._queue_manual_play(media)
         self._set_status(_("Streaming {title} ({description})", title=media.title, description=session.description))
 
-    def _start_playlist_session(self, playlist: PlexObject) -> None:
+    def _start_playlist_session(self, playlist: PlexObject, *, shuffle: bool = False) -> None:
         def play(result: Optional[Tuple[PlayableMedia, RadioSession]], error: Optional[Exception]) -> None:
             if result is None:
                 wx.MessageBox(
@@ -1653,7 +1976,12 @@ class MainFrame(wx.Frame):
             self._active_playlist_key = str(playlist_key) if playlist_key is not None else None
             self._set_status(_("Streaming {title} (Playlist)", title=media.title))
 
-        self._play_in_background(lambda service: service.start_playlist(playlist), play)
+        def start(service):
+            if shuffle:
+                return service.start_playlist(playlist, shuffle=True)
+            return service.start_playlist(playlist)
+
+        self._play_in_background(start, play)
 
     def _start_queue_media(self, media: PlayableMedia, session: RadioSession, index: Optional[int] = None) -> None:
         """Play one item of a queue without dropping the queue or restarting the playlist."""
@@ -1665,7 +1993,8 @@ class MainFrame(wx.Frame):
             self._playlist_launching = was_launching
         self._register_radio_session(media, session, pending_index=index)
         self._queue_manual_play(media)
-        self._selected_playable = media
+        if media.item is self._selected_object:
+            self._selected_playable = media
 
     def _register_radio_session(
         self,
@@ -1777,6 +2106,10 @@ class MainFrame(wx.Frame):
 
     def _handle_skip(self, direction: int) -> None:
         """Skip to the next or previous track in the active queue/radio session."""
+        current = self._playback_panel._current
+        if current and current.media_type == "live" and self._online.channels:
+            self._online.tune(self._online.channels, (self._online.index + direction) % len(self._online.channels))
+            return
         session = self._active_queue_session
         if not session or not self._service:
             wx.Bell()
@@ -1836,11 +2169,11 @@ class MainFrame(wx.Frame):
                     self._handle_queue_activate(index)
                     return
             if self._service and self._selected_object:
-                if self._play_selected_object(self._selected_object):
+                if self._play_selected_object(self._selected_object, options=event.ShiftDown()):
                     return
         event.Skip()
 
-    def _play_selected_object(self, plex_object: object) -> bool:
+    def _play_selected_object(self, plex_object: object, *, restart: bool = False, options: bool = False) -> bool:
         if not self._service:
             return False
         if isinstance(plex_object, MusicCategory) or isinstance(plex_object, MusicAlphaBucket):
@@ -1860,7 +2193,7 @@ class MainFrame(wx.Frame):
             self._radio_loading = False
             self._start_radio_option(option)
             return True
-        if isinstance(plex_object, PlexObject) and getattr(plex_object, "type", "") == "playlist":
+        if isinstance(plex_object, PlexObject) and getattr(plex_object, "type", "") in {"playlist", "album", "artist"}:
             self._start_playlist_session(cast(PlexObject, plex_object))
             return True
 
@@ -1869,12 +2202,16 @@ class MainFrame(wx.Frame):
                 wx.Bell()
                 self._set_status(_("Nothing available to play."))
                 return
+            if restart:
+                playable = replace(playable, resume_offset=0)
+            if options and not self._choose_video_options(playable):
+                return
             self._start_playback(playable)
             self._queue_manual_play(playable)
             if plex_object is self._selected_object:
                 self._selected_playable = playable
 
-        if plex_object is self._selected_object and self._selected_playable:
+        if not options and plex_object is self._selected_object and self._selected_playable:
             play(self._selected_playable)
             return True
 
@@ -1885,21 +2222,33 @@ class MainFrame(wx.Frame):
                     playable = service.resolve_playable(cast(PlexObject, plex_object))
                 except Exception as exc:  # noqa: BLE001
                     print(f"[Playback] Unable to resolve selected media: {exc}")
-            return playable or self._first_playable_descendant(service, cast(PlexObject, plex_object))
+            playable = playable or self._first_playable_descendant(service, cast(PlexObject, plex_object))
+            if options and playable:
+                playable.video = video_details(service.ensure_server(), playable.item.ratingKey)
+            return playable
 
         self._play_in_background(look_up, play)
         return True
+
+    def _play_metadata(self, media):
+        if media is self._selected_playable and getattr(self._selected_object, "type", "") in {"album", "artist", "playlist"}:
+            self._play_selection()
+        else:
+            self._start_playback(media)
 
     def _start_playback(self, media: PlayableMedia, *, preserve_queue: bool = False) -> None:
         # This replaces anything still being looked up.
         self._play_request_token += 1
         if not preserve_queue:
+            if self._active_queue_session:
+                self._playback_panel.clear_queue()
             self._active_queue_session = None
             self._nav_tree.set_queue_items([])
             self._queue_last_focus_index = -1
         if (
             not self._playlist_launching
             and self._selected_playlist is not None
+            and media is self._selected_playable
             and self._selected_object is self._selected_playlist
         ):
             playlist_obj = self._selected_playlist
@@ -1909,6 +2258,23 @@ class MainFrame(wx.Frame):
                 if not key_str or key_str != (self._active_playlist_key or ""):
                     self._start_playlist_session(playlist_obj)
                     return
+        if media.media_type in {"episode", "movie"} and not media.video and isinstance(self._service, PlexService):
+            service = self._service
+            token = self._play_request_token
+
+            def load_details():
+                try:
+                    details = video_details(service.ensure_server(), media.item.ratingKey)
+                except Exception:
+                    return
+                wx.CallAfter(apply_details, details)
+
+            def apply_details(details):
+                if not self._closing and self._service is service and self._play_request_token == token:
+                    media.video = details
+                    self._playback_panel.apply_audio_preference(media)
+
+            threading.Thread(target=load_details, daemon=True).start()
         self._schedule_progress_flush(5000)
         mode = self._playback_panel.play(media)
         if mode != "libvlc":
@@ -1932,26 +2298,33 @@ class MainFrame(wx.Frame):
             self._metadata_panel.update_content(None, None)
             self._metadata_panel.set_radio_state(visible=False)
 
-    def _handle_sign_in(self, _event: wx.CommandEvent) -> None:
+    def _handle_sign_in(self, _event: wx.CommandEvent, *, link_code=False) -> None:
         if self._account:
             wx.MessageBox(_("You are already signed in."), "Plexible", wx.ICON_INFORMATION | wx.OK, parent=self)
             return
         def pin_ready(pin_code: str, oauth_url: str) -> None:
-            wx.CallAfter(lambda: self._set_status(
-                _("Plex PIN: {pin} — visit {url} to approve", pin=pin_code, url=oauth_url)
-            ))
+            def show_pin():
+                if self._closing or self._account:
+                    return
+                if link_code and pin_code and wx.TheClipboard.Open():
+                    try:
+                        wx.TheClipboard.SetData(wx.TextDataObject(pin_code))
+                    finally:
+                        wx.TheClipboard.Close()
+                if pin_code:
+                    self._set_status(_("Plex PIN: {pin} — visit {url} to approve", pin=pin_code, url=oauth_url))
+                else:
+                    self._set_status(_("Approve sign-in in your browser."))
+
+            wx.CallAfter(show_pin)
 
         def callback(success: bool, account: Optional[MyPlexAccount], error: Optional[Exception]) -> None:
             wx.CallAfter(self._on_auth_result, success, account, error)
 
-        self._show_busy(
-            _(
-                "A browser window was opened for Plex authentication."
-                "\nIf the browser did not open, check the status bar for a PIN code."
-                "\nVisit https://plex.tv/link and enter the PIN to approve."
-            )
-        )
-        self._auth.authenticate_with_browser(callback, on_pin_ready=pin_ready)
+        self._signin_item.Enable(False)
+        self._link_item.Enable(False)
+        self._show_busy(_("Approve sign-in in your browser."))
+        self._auth.authenticate_with_browser(callback, on_pin_ready=pin_ready, link_code=link_code)
 
     def _on_auth_result(self, success: bool, account: Optional[MyPlexAccount], error: Optional[Exception]) -> None:
         if self._closing:
@@ -1959,6 +2332,7 @@ class MainFrame(wx.Frame):
         self._cancel_progress_flush_timer()
         self._flush_pending_progress_sync()
         self._clear_busy()
+        self._update_menu_state()
         if success and account:
             self._set_account(account)
         else:
@@ -1977,6 +2351,7 @@ class MainFrame(wx.Frame):
             return
         # First, while there is still a service to send the last position to.
         self._playback_panel.stop()
+        self._online.reset()
         self._auth.sign_out()
         self._account = None
         self._service = None
@@ -2003,7 +2378,7 @@ class MainFrame(wx.Frame):
         else:
             self._set_status(_("Sign in to refresh libraries."))
 
-    def _handle_search(self, _event: wx.CommandEvent) -> None:
+    def _handle_search(self, _event: wx.CommandEvent, scope: str = "", query: str = "") -> None:
         if not self._service:
             wx.MessageBox(
                 _("Sign in to search your Plex libraries."),
@@ -2012,20 +2387,22 @@ class MainFrame(wx.Frame):
                 parent=self,
             )
             return
-        entry = wx.TextEntryDialog(
-            self,
-            _("Enter a keyword to search across all libraries:"),
-            _("Global Search"),
-        )
-        _localise_stock_buttons(entry)
-        if entry.ShowModal() != wx.ID_OK:
-            entry.Destroy()
-            return
-        query = entry.GetValue().strip()
-        entry.Destroy()
         if not query:
-            return
+            entry = wx.TextEntryDialog(
+                self,
+                _("Enter a keyword to search across all libraries:"),
+                _("Global Search"),
+            )
+            _localise_stock_buttons(entry)
+            if entry.ShowModal() != wx.ID_OK:
+                entry.Destroy()
+                return
+            query = entry.GetValue().strip()
+            entry.Destroy()
+            if not query:
+                return
 
+        service = self._service
         results_dialog = SearchResultsDialog(self, query)
 
         def on_hit(received: Iterable[SearchHit]) -> None:
@@ -2041,13 +2418,15 @@ class MainFrame(wx.Frame):
 
         def worker() -> None:
             try:
-                self._service.search_all_servers(
+                service.search_all_servers(
                     query,
                     limit_per_server=50,
-                    on_hit=lambda hits: wx.CallAfter(on_hit, list(hits)),
+                    on_hit=lambda hits: wx.CallAfter(
+                        on_hit, [hit for hit in hits if not scope or matches_scope(hit.item, scope)]
+                    ),
                     on_status=lambda msg: wx.CallAfter(on_status, msg),
                 )  # type: ignore[union-attr]
-                errors = self._service.last_search_errors() if self._service else []
+                errors = service.last_search_errors()
                 wx.CallAfter(results_dialog.finish, errors)
             except Exception as exc:  # noqa: BLE001
                 wx.CallAfter(results_dialog.finish_with_error, str(exc))
@@ -2502,6 +2881,7 @@ class MainFrame(wx.Frame):
     def _update_menu_state(self) -> None:
         signed_in = getattr(self, "_account", None) is not None
         self._signin_item.Enable(not signed_in)
+        self._link_item.Enable(not signed_in)
         self._signout_item.Enable(signed_in)
         self._refresh_item.Enable(signed_in or self._auth.has_saved_token())
         self._search_item.Enable(signed_in)
@@ -2509,6 +2889,8 @@ class MainFrame(wx.Frame):
         self._refresh_player_menu()
 
     def _handle_timeline_update(self, media: PlayableMedia, state: str, position: int, duration: int, sync: bool = False) -> None:
+        if media.media_type == "live":
+            return
         # Signing out clears self._service while the update is still being sent.
         service = self._service
         if not service:
@@ -2549,6 +2931,9 @@ class MainFrame(wx.Frame):
             progress_ratio = bounded_position / bounded_duration
             near_completion = progress_ratio >= 0.97
 
+        if state == "playing" and media.media_type == "track" and rating_key in self._radio_sessions and not self._closing:
+            if 0 < bounded_duration - bounded_position <= 12000:
+                self._prime_autoplay_candidate(media)
         if rating_key and near_completion:
             if not self._closing:
                 if state == "stopped":
@@ -2664,21 +3049,35 @@ class MainFrame(wx.Frame):
             return
         self._autoplay_flagged.add(source_key)
         session = self._radio_sessions.get(source_key)
+        repeat = self._repeat
 
         def worker() -> None:
             next_media: Optional[PlayableMedia] = None
             next_index: Optional[int] = None
-            if session:
+            if repeat == 1:
+                next_media = replace(media, resume_offset=0)
+                next_index = session.current_index if session else None
+            elif session:
                 try:
                     next_media, next_index = _next_radio_track(service, session) or (None, None)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[Radio] Unable to fetch next radio track: {exc}")
-            if next_media is None:
+                if next_media is None and repeat == 2 and session.queue.items:
+                    try:
+                        next_media = service.to_playable(service._ensure_queue_item_loaded(session.queue.items[0]))
+                        next_index = 0
+                    except Exception:
+                        next_media = None
+            if next_media is None and not session:
                 try:
                     next_media = service.next_in_series(media.item)
                 except Exception as exc:  # noqa: BLE001
                     print(f"[Autoplay] Unable to evaluate next episode for {source_key}: {exc}")
-            wx.CallAfter(self._apply_autoplay_candidate, service, source_key, session, next_media, next_index)
+            wx.CallAfter(apply, next_media, next_index)
+
+        def apply(next_media, next_index):
+            if repeat == self._repeat and (not session or self._radio_sessions.get(source_key) is session):
+                self._apply_autoplay_candidate(service, source_key, session, next_media, next_index)
 
         threading.Thread(target=worker, name="PlexAutoplayLookup", daemon=True).start()
 
@@ -2694,7 +3093,11 @@ class MainFrame(wx.Frame):
             return
         if session and next_index is None:
             # The queue has come to its end.
-            self._clear_radio_session_for_key(source_key)
+            if self._autoplay_pending_source == source_key:
+                self._clear_radio_session_for_key(source_key)
+            else:
+                # A track may still be added before the current one ends.
+                self._autoplay_flagged.discard(source_key)
         next_key_raw = getattr(next_media.item, "ratingKey", None) if next_media else None
         if next_key_raw is None:
             return
@@ -2725,7 +3128,9 @@ class MainFrame(wx.Frame):
 
     def _schedule_autoplay_if_ended(self, source_key: str) -> None:
         if self._autoplay_pending_source == source_key and not self._autoplay_timer:
-            self._autoplay_timer = wx.CallLater(900, self._autoplay_next, source_key)
+            candidate = self._autoplay_candidates.get(self._autoplay_sources.get(source_key))
+            delay = 25 if candidate and candidate.media_type == "track" else 900
+            self._autoplay_timer = wx.CallLater(delay, self._autoplay_next, source_key)
 
     def _autoplay_next(self, source_key: str) -> None:
         self._autoplay_timer = None
@@ -2750,17 +3155,21 @@ class MainFrame(wx.Frame):
         print(f"[Autoplay] Starting next episode {next_key} (source {source_key_str})")
         self._autoplay_pending_source = None
         self._remove_autoplay_candidate(source_key=source_key_str, clear_flag=True)
-        self._start_playback(media, preserve_queue=True)
         if pending_session:
-            self._register_radio_session(media, pending_session, pending_index=pending_index)
+            self._start_queue_media(media, pending_session, pending_index)
+        else:
+            self._start_playback(media, preserve_queue=True)
+        if pending_session:
             self._update_queue_display(
                 pending_session,
                 media,
                 focus=False,
                 highlight_index=pending_index if pending_index is not None else pending_session.current_index,
             )
-        self._queue_manual_play(media)
-        self._set_status(_("Auto-playing next episode: {title}", title=media.title))
+        else:
+            self._queue_manual_play(media)
+        if not pending_session and self._repeat != 1:
+            self._set_status(_("Auto-playing next episode: {title}", title=media.title))
 
     def _remove_autoplay_candidate(
         self,
@@ -2812,7 +3221,7 @@ class MainFrame(wx.Frame):
             self._remove_autoplay_candidate(next_key=rating_key, clear_flag=True)
             self._autoplay_flagged.discard(rating_key)
             self._last_queue_play_key = rating_key
-            resume = int(getattr(media, "resume_offset", 0) or getattr(media.item, "viewOffset", 0) or 0)
+            resume = int(getattr(media, "resume_offset", 0) or 0)
             server_id = _server_id(media.item)
             if resume > 0:
                 self._last_positions[server_id, rating_key] = resume
@@ -2919,6 +3328,11 @@ class MainFrame(wx.Frame):
         media = self._playback_panel._current
         if media:
             parts.append(_("Playing: {title}", title=media.title))
+            position = self._playback_panel._current_position() // 1000
+            duration = self._playback_panel._current_duration() // 1000
+            if duration:
+                parts.append(_("{elapsed} of {duration}", elapsed=time.strftime("%H:%M:%S", time.gmtime(position)),
+                               duration=time.strftime("%H:%M:%S", time.gmtime(duration))))
         # Mode
         mode = state.get("mode", "")
         if mode == "libvlc" and not state.get("can_pause", False):
@@ -3107,6 +3521,7 @@ class MainFrame(wx.Frame):
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         self._closing = True
+        self._online.reset()
         if hasattr(self, "_playback_panel"):
             try:
                 self._playback_panel.set_fullscreen(False)

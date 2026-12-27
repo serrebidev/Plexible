@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import threading
 import time
@@ -20,6 +20,7 @@ from plexapi.playqueue import PlayQueue
 from plexapi.server import PlexServer
 
 from .config import ConfigStore
+from .video import VideoDetails
 from .i18n import _, N_, ngettext
 
 
@@ -28,10 +29,13 @@ class PlayableMedia:
     title: str
     media_type: str
     key: str
-    stream_url: str
-    browser_url: Optional[str]
+    stream_url: str = field(repr=False)
+    browser_url: Optional[str] = field(repr=False)
     resume_offset: int
     item: PlexObject
+    video: Optional[VideoDetails] = None
+    audio_index: Optional[int] = None
+    subtitle_index: Optional[int] = None
 
 
 @dataclass
@@ -290,6 +294,7 @@ class PlexService:
         self._resources: List[MyPlexResource] = []
         self._server: Optional[PlexServer] = None
         self._current_resource_id: Optional[str] = None
+        self._remote = False
         self._last_connect_fallback: bool = False
         self._last_search_errors: List[str] = []
         self._radio_station_cache: Dict[str, List[MusicRadioStation]] = {}
@@ -415,6 +420,7 @@ class PlexService:
         if resource not in self._resources:
             self._resources.append(resource)
         server = self._connect_with_strategy(resource, reason="connect")
+        self._remote = isinstance(resource, MyPlexResource) and server._baseurl not in resource.preferred_connections(locations=["local"])
         self._server = server
         self._current_resource_id = resource.clientIdentifier
         self._config.set_selected_server(resource.clientIdentifier)
@@ -1838,9 +1844,9 @@ class PlexService:
             return self._start_synthetic_radio(section, mode, option.label or option.id, seed_rating_key=seed_rating_key)
         raise RuntimeError(f"Unsupported radio option action '{action}'.")
 
-    def start_playlist(self, playlist: PlexObject) -> tuple[PlayableMedia, RadioSession]:
+    def start_playlist(self, playlist: PlexObject, *, shuffle: bool = False) -> tuple[PlayableMedia, RadioSession]:
         server = self.ensure_server()
-        queue = self._create_play_queue(server, playlist, shuffle=0, continuous=0)
+        queue = self._create_play_queue(server, playlist, shuffle=int(shuffle), continuous=0)
         queue.refresh()
         section_id = self._normalize_section_id(getattr(playlist, "librarySectionID", None))
         description = getattr(playlist, "title", None) or _("Playlist")
@@ -1957,7 +1963,6 @@ class PlexService:
         server = self.ensure_server()
         direct_url: Optional[str] = None
         fallback_url: Optional[str] = None
-        resume_offset = self._start_offset(node)
 
         media = getattr(node, "media", None)
         if media:
@@ -1974,7 +1979,15 @@ class PlexService:
 
         if hasattr(node, "getStreamURL"):
             try:
-                fallback_url = node.getStreamURL(offset=resume_offset)
+                # VLC seeks on the full timeline. Starting the transcode at
+                # viewOffset as well breaks restart and seeking backwards.
+                rate = self._config.get("remote_bitrate") if self._remote else None
+                if rate in (1500, 3000, 5000, 10000, 20000) and node.type in ("movie", "episode"):
+                    fallback_url = node.getStreamURL(offset=0, maxVideoBitrate=rate, protocol="hls")
+                    if fallback_url:
+                        direct_url = None
+                else:
+                    fallback_url = node.getStreamURL(offset=0)
             except Exception:  # noqa: BLE001 - best effort, continue to other fallbacks
                 fallback_url = None
 
@@ -2613,6 +2626,13 @@ class PlexService:
             )
             or []
         )
+
+    def add_to_playlist(self, item, playlist=None, name=None):
+        if playlist is None:
+            return self.ensure_server().createPlaylist(name, items=[item])
+        playlist.addItems([item])
+        self._playlist_items_cache.pop(f"playlist:{playlist.ratingKey}", None)
+        return playlist
 
     def playlist(self, title: str) -> Playlist:
         """Get a specific playlist by title."""

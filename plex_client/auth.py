@@ -95,6 +95,8 @@ class AuthManager:
         callback: AuthCallback,
         timeout: int = 600,
         on_pin_ready: Optional[Callable[[str, str], None]] = None,
+        *,
+        link_code: bool = False,
     ) -> None:
         """Start a browser OAuth flow using the Plex PIN API.
 
@@ -104,7 +106,14 @@ class AuthManager:
 
         def worker() -> None:
             try:
-                pin = MyPlexPin(clientIdentifier=self._config.get_client_id())
+                client_id = self._config.get_client_id()
+                if link_code:
+                    from plexapi.myplex import MyPlexPinLogin
+
+                    pin = MyPlexPinLogin(headers={"X-Plex-Product": "Plexible",
+                                                "X-Plex-Client-Identifier": client_id}, oauth=False)
+                else:
+                    pin = MyPlexPin(clientIdentifier=client_id)
                 # hasattr()/getattr() must not be used to probe these: they are
                 # properties that raise (BadRequest for a PIN on an OAuth login),
                 # and only AttributeError would be swallowed by getattr defaults.
@@ -112,7 +121,7 @@ class AuthManager:
                     pin_code = str(pin.pin or "")
                 except Exception:
                     pin_code = ""
-                oauth_url = str(pin.oauthUrl or "")
+                oauth_url = "https://plex.tv/link" if link_code else str(pin.oauthUrl or "")
                 if not oauth_url:
                     # Without a URL the flow can only sit until the timeout expires.
                     raise AuthError(_("Plex did not return a sign-in URL."))
@@ -120,10 +129,14 @@ class AuthManager:
                 # Always notify the UI of the PIN code / URL so the user can
                 # paste them manually if the browser did not open.
                 if on_pin_ready:
-                    on_pin_ready(pin_code or "???", oauth_url or "https://plex.tv/link")
+                    on_pin_ready(pin_code, oauth_url)
                 if not opened:
-                    print(f"[Auth] Browser may not have opened. PIN: {pin_code} URL: {oauth_url}")
-                token = pin.waitForAuthToken(timeout=timeout)
+                    print("[Auth] Browser may not have opened.")
+                if link_code:
+                    pin.run(timeout=timeout)
+                    token = pin.token if pin.waitForLogin() else None
+                else:
+                    token = pin.waitForAuthToken(timeout=timeout)
                 if not token:
                     raise AuthError(_("Authentication timed out before approval."))
                 account = MyPlexAccount(token=token)

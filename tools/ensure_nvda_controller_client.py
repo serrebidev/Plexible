@@ -11,6 +11,7 @@ Usage: python tools/ensure_nvda_controller_client.py --dest bin
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import platform
 import re
@@ -50,10 +51,38 @@ def _arch_folder() -> str:
     return "x64" if sys.maxsize > 2**32 else "x86"
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _looks_like_dll(path: Path) -> bool:
+    """Cheap PE check, so a truncated leftover is never trusted as the DLL."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(4096)
+    except OSError:
+        return False
+    if len(header) < 0x40 or not header.startswith(b"MZ"):
+        return False
+    pe_offset = int.from_bytes(header[0x3C:0x40], "little")
+    return header[pe_offset:pe_offset + 4] == b"PE\0\0"
+
+
+def _existing_dll_is_valid(dest_dll: Path, checksum_file: Path) -> bool:
+    """Reuse a downloaded DLL only when its recorded hash still matches."""
+    try:
+        expected = checksum_file.read_text(encoding="ascii").strip()
+        actual = _sha256(dest_dll.read_bytes())
+    except OSError:
+        return False
+    return bool(expected) and actual == expected and _looks_like_dll(dest_dll)
+
+
 def ensure_nvda_controller_client(dest_dir: Path) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_dll = dest_dir / "nvdaControllerClient.dll"
-    if dest_dll.is_file():
+    checksum_file = dest_dir / (dest_dll.name + ".sha256")
+    if dest_dll.is_file() and _existing_dll_is_valid(dest_dll, checksum_file):
         return dest_dll
 
     url = _latest_controller_zip_url()
@@ -65,7 +94,16 @@ def ensure_nvda_controller_client(dest_dir: Path) -> Path:
         dll_bytes = archive.read(dll_name)
     except KeyError as exc:
         raise RuntimeError(f"NVDA controller client ZIP did not contain {dll_name}.") from exc
-    dest_dll.write_bytes(dll_bytes)
+    digest = _sha256(dll_bytes)
+    # Write beside the destination and rename it over, so an interrupted run
+    # leaves the old DLL or a stray .tmp, never a truncated DLL in place.
+    tmp_dll = dest_dir / (dest_dll.name + ".tmp")
+    tmp_dll.write_bytes(dll_bytes)
+    if tmp_dll.stat().st_size != len(dll_bytes) or _sha256(tmp_dll.read_bytes()) != digest:
+        tmp_dll.unlink(missing_ok=True)
+        raise RuntimeError("Downloaded NVDA controller client failed verification.")
+    tmp_dll.replace(dest_dll)
+    checksum_file.write_text(digest + "\n", encoding="ascii")
 
     for source_name, output_name in (
         ("license.txt", "nvdaControllerClient-license.txt"),

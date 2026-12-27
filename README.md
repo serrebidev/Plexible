@@ -14,6 +14,10 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Lazy-loaded navigation tree for large libraries (movies, shows, music, photos, and collections).
 - Metadata viewer with quick playback controls.
 - Embedded playback surface powered by LibVLC.
+- The **Plex** menu includes live TV, favorites, program guides, reminders and free movies and shows. On-demand titles open in Plexible's embedded Plex player. On Windows this requires WebView2. Plex may ask you to sign in again in that view.
+- Press **F1** for keyboard commands. **Shift+Enter** opens video options, **Ctrl+K** skips an intro or credits, and **Ctrl+D** opens a live channel's guide.
+- Play an album or artist as a queue. **Ctrl+H** starts a shuffled queue, **Ctrl+R** changes repeat, **Ctrl+U** adds to the current queue and **Ctrl+Shift+U** adds to a saved playlist.
+- See the [Plex feature comparison and keyboard test](docs/plex-comparison.md) for coverage and limitations.
 - Global search across all Plex libraries with `Ctrl+F`, plus quick server switching from the File menu.
 - Available in English and French (follows the system language, or pick one under **Help > Language**).
 
@@ -39,6 +43,7 @@ More serrebi projects: [projects.serrebiradio.com](https://projects.serrebiradio
 - Configuration and the Plex authentication token are stored in `config.json` next to `main.py` (or next to `Plexible.exe`). If that folder is read-only, Plexible uses `%APPDATA%\Plexible` on Windows, `~/Library/Application Support/Plexible` on macOS and `$XDG_CONFIG_HOME/Plexible` (normally `~/.config/Plexible`) on Linux. `PLEXIBLE_CONFIG_DIR` overrides all of these.
 - A damaged `config.json` is kept as `config.json.bad` and replaced with a fresh one.
 - The client id persists between runs to avoid repeated approval prompts.
+- New Windows sign-ins store the token using Windows account protection. Sign in again after moving a protected profile to a different computer or Windows user. Older plain-text tokens remain readable. The link-code sign-in option copies the short code to the clipboard.
 - Playback uses the Plex stream URLs directly. Depending on codecs installed locally, videos may sometimes fall back to Plex's transcoding pipeline.
 
 ## Languages

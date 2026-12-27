@@ -64,4 +64,6 @@ def main(tag):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: {os.path.basename(sys.argv[0])} vX.Y.Z")
     main(sys.argv[1])

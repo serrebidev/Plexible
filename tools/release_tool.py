@@ -93,7 +93,9 @@ def _determine_bump(commits: Iterable[Tuple[str, str]]) -> str:
 
 def _next_version(current: Optional[Tuple[int, int, int]], bump: str) -> Tuple[int, int, int]:
     if current is None:
-        return 1, 4, 2
+        # No semver tag yet: the first computed release is the floor itself,
+        # never a version below it.
+        return MIN_VERSION
     major, minor, patch = current
     if bump == "major":
         return major + 1, 0, 0

@@ -125,7 +125,8 @@ def test_error_events_are_detached_from_a_finished_player(player):
     player.panel.play(_movie())
     manager = player.panel._vlc_event_manager
     player.panel.stop()
-    manager.event_detach.assert_called_once_with(playback.vlc.EventType.MediaPlayerEncounteredError)
+    manager.event_detach.assert_any_call(playback.vlc.EventType.MediaPlayerEncounteredError)
+    manager.event_detach.assert_any_call(playback.vlc.EventType.MediaPlayerEndReached)
 
 
 def test_the_token_is_never_printed(player, capsys):
@@ -150,3 +151,25 @@ def test_seeking_while_paused_still_reports_paused(player):
     player.panel.pause()
     player.panel.seek_to(5000)
     assert states[-1] == "paused"
+
+
+def test_marker_skip_and_description_use_vlc_track_ids(player, monkeypatch):
+    from plex_client.video import VideoDetails
+
+    movie = _movie()
+    movie.video = VideoDetails(("Main", "AD"), (), 1, ((0, 3000, "intro"),), (0, 8000), "")
+    panel = player.panel
+    panel._config.get = {"skip_intros": True, "prefer_ad": True}.get
+    panel.play(movie)
+    vlc_player = panel._vlc_player
+    vlc_player.audio_get_track_description.return_value = [(-1, b"Off"), (9, b"One"), (14, b"Two")]
+    vlc_player.audio_set_track.return_value = 0
+    panel.apply_audio_preference(movie)
+    vlc_player.audio_set_track.assert_called_once_with(14)
+    seek = MagicMock(return_value=True)
+    monkeypatch.setattr(panel, "seek_to", seek)
+    panel._check_marker(100)
+    panel._check_marker(200)
+    seek.assert_called_once_with(3000)
+    panel.jump("chapter")
+    seek.assert_called_with(8000)

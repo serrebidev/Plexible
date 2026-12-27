@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import wx
@@ -21,6 +21,8 @@ class NodePayload:
     identifier: str
     queue_index: Optional[int] = None
     loading: bool = False
+    # focus_path steps waiting for this node's children to finish loading.
+    focus_waiters: List[Callable[[], None]] = field(default_factory=list)
     # Tree item ids say nothing once the item is gone: Windows gives the same
     # handle to new items. Work that finishes later checks this instead.
     deleted: bool = False
@@ -241,7 +243,9 @@ class NavigationTree(wx.TreeCtrl):
             return
         if payload.kind == "placeholder":
             return
-        if not self._has_placeholder(item):
+        # An error child means the last load failed; expanding again is the
+        # retry, so it passes this gate like a placeholder does.
+        if not self._has_placeholder(item) and not self._has_child_of_kind(item, "error"):
             return
         if payload.loading:
             return
@@ -281,7 +285,9 @@ class NavigationTree(wx.TreeCtrl):
             was_expanded = self.IsExpanded(item)
         except RuntimeError:
             return
-        self._replace_children(item, children)
+        self._replace_children(
+            item, children, completion=lambda: self._resume_focus_waiters(payload)
+        )
         if was_expanded and item.IsOk() and self.ItemHasChildren(item):
             try:
                 self.Expand(item)
@@ -297,6 +303,12 @@ class NavigationTree(wx.TreeCtrl):
         except RuntimeError:
             return
         self._show_error(item, exc)
+        self._resume_focus_waiters(payload)
+
+    def _resume_focus_waiters(self, payload: NodePayload) -> None:
+        waiters, payload.focus_waiters = payload.focus_waiters, []
+        for waiter in waiters:
+            waiter()
 
     def _ensure_queue_root(self) -> Optional[wx.TreeItemId]:
         if self._destroyed:
@@ -379,14 +391,17 @@ class NavigationTree(wx.TreeCtrl):
             return
         self.SetItemTextColour(placeholder, wx.Colour(120, 120, 120))
 
-    def _has_placeholder(self, item: wx.TreeItemId) -> bool:
+    def _has_child_of_kind(self, item: wx.TreeItemId, kind: str) -> bool:
         child, cookie = self.GetFirstChild(item)
         while child and child.IsOk():
             payload = self._payload(child)
-            if payload and payload.kind == "placeholder":
+            if payload and payload.kind == kind:
                 return True
             child, cookie = self.GetNextChild(item, cookie)
         return False
+
+    def _has_placeholder(self, item: wx.TreeItemId) -> bool:
+        return self._has_child_of_kind(item, "placeholder")
 
     def _is_expandable(self, plex_object: object) -> bool:
         if isinstance(plex_object, (MusicCategory, MusicAlphaBucket)):
@@ -442,7 +457,7 @@ class NavigationTree(wx.TreeCtrl):
     def _schedule_focus_first_child(
         self, item: wx.TreeItemId, payload: Optional[NodePayload], attempts: int = 8, delay_ms: int = 90
     ) -> None:
-        if attempts <= 0 or self._is_gone(item, payload):
+        if self._is_gone(item, payload):
             return
         child = self.first_real_child(item)
         if child and child.IsOk():
@@ -451,6 +466,13 @@ class NavigationTree(wx.TreeCtrl):
                 self.EnsureVisible(child)
             except RuntimeError:
                 pass
+            return
+        if payload is not None and payload.loading:
+            # The load this focus move waits on is still running; a fixed
+            # attempt budget gives up on slow servers before it lands.
+            wx.CallLater(delay_ms, self._schedule_focus_first_child, item, payload, attempts, delay_ms)
+            return
+        if attempts <= 0:
             return
         wx.CallLater(delay_ms, self._schedule_focus_first_child, item, payload, attempts - 1, delay_ms)
 
@@ -479,7 +501,15 @@ class NavigationTree(wx.TreeCtrl):
         child_item = self._find_child_by_identifier(parent_item, target_id)
         if not child_item:
             parent_obj = parent_payload.plex_object if parent_payload else None
-            if not parent_obj or parent_payload.loading:
+            if not parent_obj:
+                return
+            if parent_payload.loading:
+                # An expansion is already fetching this node's children; run
+                # this step again once they land instead of dropping the
+                # focus move on the floor.
+                parent_payload.focus_waiters.append(
+                    lambda: self._focus_path_step(lineage, index, parent_item, parent_payload)
+                )
                 return
             parent_payload.loading = True
 

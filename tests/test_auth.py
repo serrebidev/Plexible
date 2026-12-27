@@ -45,3 +45,23 @@ def test_a_late_rejection_does_not_remove_a_newer_sign_in(manager, monkeypatch):
     with pytest.raises(auth.AuthError):
         manager.load_saved_account()
     assert manager._config.get_auth_token() == "new"
+
+
+def test_short_link_code_is_separate_from_browser_oauth(manager, monkeypatch):
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    login = MagicMock(pin="ABCD", token="new")
+    factory = MagicMock(return_value=login)
+    monkeypatch.setattr("plexapi.myplex.MyPlexPinLogin", factory)
+    opened = MagicMock(return_value=True)
+    monkeypatch.setattr(auth.webbrowser, "open", opened)
+    monkeypatch.setattr(auth, "MyPlexAccount", MagicMock())
+    ready = MagicMock()
+    done = Event()
+    manager.authenticate_with_browser(lambda *args: done.set(), on_pin_ready=ready, link_code=True)
+    assert done.wait(3)
+    assert factory.call_args.kwargs["oauth"] is False
+    opened.assert_called_once_with("https://plex.tv/link")
+    ready.assert_called_once_with("ABCD", "https://plex.tv/link")
+    assert manager._config.get_auth_token() == "new"

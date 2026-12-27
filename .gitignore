@@ -3,6 +3,10 @@
 
 # Local user config - contains the Plex auth token, never publish
 config.json
+config.json.bad
+config.tmp
+audio-description-*.json
+audio-description-*.tmp
 
 # Local tool cache
 .freebuff/

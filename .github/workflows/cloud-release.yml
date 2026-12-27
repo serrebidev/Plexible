@@ -119,12 +119,16 @@ jobs:
             echo "ref=$tag" >> "$GITHUB_OUTPUT"
           fi
 
+      # build_exe.bat puts the zip in the repo root, not release/, and a
+      # build-mode (dry-run) manifest is Plexible-update.local.json; match
+      # what the build actually produces or this step finds nothing.
       - uses: actions/upload-artifact@v7
         with:
           name: Plexible-windows
           path: |
-            release/Plexible-v*.zip
+            Plexible-v*.zip
             release/Plexible-update.json
+            release/Plexible-update.local.json
           if-no-files-found: error
 
   unix:

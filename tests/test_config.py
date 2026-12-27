@@ -1,8 +1,9 @@
 """Tests for configuration management."""
 from __future__ import annotations
 
+import os
+
 import pytest
-from unittest.mock import patch, mock_open
 import json
 from pathlib import Path
 
@@ -29,21 +30,50 @@ class TestConfigStore:
         from plex_client.config import ConfigStore
         assert ConfigStore is not None
 
-    def test_get_client_id(self, mock_config_data):
+    def test_get_client_id(self, tmp_path, monkeypatch, mock_config_data):
         """Test getting client ID."""
-        with patch("builtins.open", mock_open(read_data=json.dumps(mock_config_data))):
-            with patch("os.path.exists", return_value=True):
-                from plex_client.config import ConfigStore
-                # ConfigStore uses path resolution, so we need to handle that
-                assert ConfigStore is not None
+        from plex_client.config import ConfigStore
 
-    def test_default_values(self):
+        monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(ConfigStore, "LEGACY_DIR", tmp_path / "legacy")
+        (tmp_path / "config.json").write_text(json.dumps(mock_config_data), encoding="utf-8")
+
+        store = ConfigStore()
+        assert store.get_client_id() == "test-client-123"
+        # The stored ID is stable: a fresh store over the same file agrees.
+        assert ConfigStore().get_client_id() == "test-client-123"
+
+    def test_get_client_id_generates_one_when_missing(self, tmp_path, monkeypatch):
+        """A store whose client ID was cleared generates one and saves it."""
+        from plex_client.config import ConfigStore
+
+        monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(ConfigStore, "LEGACY_DIR", tmp_path / "legacy")
+
+        store = ConfigStore()
+        store.clear("client_id")
+        client_id = store.get_client_id()
+        assert isinstance(client_id, str) and client_id
+        assert ConfigStore().get_client_id() == client_id
+
+    def test_default_values(self, tmp_path, monkeypatch):
         """Test that default values are used when config doesn't exist."""
         from plex_client.config import ConfigStore
-        # Just verify the class exists and has expected methods
-        assert hasattr(ConfigStore, 'get_client_id')
-        assert hasattr(ConfigStore, 'get_auth_token')
-        assert hasattr(ConfigStore, 'get_selected_server')
+
+        monkeypatch.setenv("PLEXIBLE_CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(ConfigStore, "LEGACY_DIR", tmp_path / "legacy")
+
+        store = ConfigStore()
+        client_id = store.get_client_id()
+        assert isinstance(client_id, str) and len(client_id) == 32  # uuid4 hex
+        assert store.get_auth_token() is None
+        assert store.get_selected_server() is None
+        assert store.get_selected_server_name() is None
+        assert store.get_preferred_servers() == []
+        assert store.get_vlc_path() is None
+        assert store.get_pending_progress("any-server") == {}
+        assert store.get_auto_check_updates() is True
+        assert store.get_language() == "auto"
 
 
 class TestAuthManager:
@@ -76,7 +106,9 @@ def test_config_override_takes_priority_over_existing_config(tmp_path, monkeypat
     config = ConfigStore()
     assert config.get_auth_token() is None
     config.set_auth_token("new-account")
-    assert json.loads((override / "config.json").read_text(encoding="utf-8"))["auth_token"] == "new-account"
+    assert ConfigStore().get_auth_token() == "new-account"
+    if os.name == "nt":
+        assert "new-account" not in (override / "config.json").read_text(encoding="utf-8")
     assert json.loads((old_dir / "config.json").read_text(encoding="utf-8"))["auth_token"] == "old-account"
 
 
@@ -228,3 +260,21 @@ def test_pending_progress_without_a_server_is_never_sent(profile):
     old = {"pending_progress": {"555": {"position": 1000, "duration": 9000, "state": "paused"}}}
     (profile / "config.json").write_text(json.dumps(old), encoding="utf-8")
     assert ConfigStore().get_pending_progress("A") == {}
+
+
+def test_frozen_profile_keeps_sign_in_and_description_cache_beside_exe(tmp_path, monkeypatch):
+    import sys
+    from plex_client.config import ConfigStore
+
+    monkeypatch.delenv("PLEXIBLE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Plexible.exe"))
+    monkeypatch.setattr(ConfigStore, "LEGACY_DIR", tmp_path / "legacy")
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    config = ConfigStore()
+    config.set_auth_token("saved")
+    assert ConfigStore().get_auth_token() == "saved"
+    cache = config.description_cache("server", 7)
+    assert cache.parent == tmp_path
+    assert cache != config.description_cache("server", 8)
+    assert cache != config.description_cache("other", 7)
