@@ -1,2 +1,5 @@
-## Fixes
-- fix(a11y): About dialog with tabbable project links
+## Features
+- Plex online/VOD features; fix the 15 full-audit bugs
+
+## Other
+- Add Dependabot version updates config

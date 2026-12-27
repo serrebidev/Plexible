@@ -1,9 +1,9 @@
 {
-  "version": "1.41.4",
-  "asset": "Plexible-v1.41.4.zip",
-  "download_url": "https://git.serrebiradio.com/serrebi/Plexible/releases/download/v1.41.4/Plexible-v1.41.4.zip",
-  "sha256": "e81bebc389d1d2ff268a8d36b39f5b1189c852f49c387809d64fd09313393b24",
-  "published_at": "2026-11-17T02:43:45.803111+00:00",
-  "notes": "## Fixes\n- fix(a11y): About dialog with tabbable project links",
+  "version": "1.43.0",
+  "asset": "Plexible-v1.43.0.zip",
+  "download_url": "https://git.serrebiradio.com/serrebi/Plexible/releases/download/v1.43.0/Plexible-v1.43.0.zip",
+  "sha256": "7f95a3e049ab5298f7b7302a5d8e0aa3fc81e6a7992e3f5576a17cb63067d93b",
+  "published_at": "2026-12-27T20:40:29.958615+00:00",
+  "notes": "## Features\n- Plex online/VOD features; fix the 15 full-audit bugs\n\n## Other\n- Add Dependabot version updates config",
   "signing_thumbprint": "FB99DDCECA07B170E0A950F0C780AD899D28D770"
 }
