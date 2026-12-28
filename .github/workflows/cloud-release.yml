@@ -9,6 +9,7 @@ name: Cloud Release
 #
 #   gh workflow run cloud-release.yml -f dry_run=true    # build all, publish nothing
 #   gh workflow run cloud-release.yml -f dry_run=false   # real release
+#   gh workflow run cloud-release.yml -f release_tag=vX  # add missing macOS and Linux files to a release
 
 on:
   workflow_dispatch:
@@ -18,6 +19,11 @@ on:
         required: false
         default: true
         type: boolean
+      release_tag:
+        description: Existing release to build macOS and Linux for; skips Windows and ignores dry_run
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -31,6 +37,7 @@ env:
 
 jobs:
   windows:
+    if: ${{ !inputs.release_tag }}
     runs-on: windows-latest
     timeout-minutes: 60
     outputs:
@@ -133,6 +140,7 @@ jobs:
 
   unix:
     needs: windows
+    if: ${{ !cancelled() && (inputs.release_tag || needs.windows.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +154,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.windows.outputs.ref }}
+          ref: ${{ inputs.release_tag || needs.windows.outputs.ref }}
 
       - uses: actions/setup-python@v7
         if: ${{ runner.os == 'macOS' }}
@@ -193,11 +201,12 @@ jobs:
           if-no-files-found: error
 
       - name: Attach to release
-        if: ${{ !inputs.dry_run }}
+        if: ${{ inputs.release_tag || !inputs.dry_run }}
         env:
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          TAG: ${{ inputs.release_tag || needs.windows.outputs.tag }}
         run: |
-          tag="${{ needs.windows.outputs.tag }}"
+          tag="$TAG"
           ext="${{ matrix.asset }}"; ext="${ext#Plexible-}"
           name="Plexible-${tag}-$ext"
           cp "dist/${{ matrix.asset }}" "$name"
